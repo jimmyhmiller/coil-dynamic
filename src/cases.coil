@@ -40,12 +40,13 @@
     (show-term "direct" (.direct r))
     (show-term (cond project "load" invoke "target" :else "result") (.result r))
     (when invoke (eprintln "  call target with saved receiver and arguments [guest collect throw]"))
+    (when (= (.kind r) "inline") (eprintln "  inline body with saved arguments [guest collect throw]"))
     (show-term "pack on miss [collect]" (.pack r))
     (show-term "resume" (.miss r))
     (eprintln "  live {} [guest collect throw] on throw unwind"
               (cond project "receiver token earlier-results"
                     (present? (.resolve r)) "receiver site"
-                    invoke "receiver callee arguments"
+                    (or invoke (= (.kind r) "inline")) "receiver callee arguments"
                     :else "left right"))) 0)
 
 (defn validate [(r Rule)] (-> String)
@@ -76,6 +77,13 @@
           (not (and (present? result) (has? result "index")
                     (has? result (if (present? owner) "owner" "receiver"))))
             "load needs a proven owner and slot"
+          :else "")
+      (= (.kind r) "inline")
+        (cond
+          (not (and (has? guard "callee") (has? guard "token"))) "inlining needs proof of callee identity"
+          (or (present? (.resolve r)) (present? result)) "inline body belongs to the caller"
+          (not (and (has? miss "callee") (has? miss "receiver") (has? miss "arguments")))
+            "inline miss needs all saved operands"
           :else "")
       (= (.kind r) "invoke")
         (cond

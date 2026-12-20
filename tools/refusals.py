@@ -52,6 +52,10 @@ def verify(root: Path, work: Path):
     check('missing call packet')
     rules.write_text(source.replace('pack vector callee receiver arguments', 'pack vector receiver callee arguments'))
     check('invalid primitive or operands for packed.pack')
+    rules.write_text(source.replace('%js-original? callee token', '%js-original? callee callee'))
+    check('inlining needs proof of callee identity')
+    rules.write_text(source.replace('%js-original? callee token', '%js-worker? callee token'))
+    check('invalid primitive or operands for inline.guard')
     rules.write_text(source)
     prims.write_text(original.replace('case => ld(x, HOST-OBJECT-PROPERTIES)',
                                      'case => do(st-wb!(x, x, HOST-OBJECT-DATA, x), x)', 1))

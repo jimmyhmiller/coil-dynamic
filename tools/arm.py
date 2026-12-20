@@ -126,3 +126,49 @@ def verify_invoice(assembly, source):
     if len(paths) != 2:
         raise ValueError('missing inline or backing learned path')
     return '\n\n'.join(paths) + '\n'
+
+
+def verify_predicate(assembly, source):
+    """Check the call-free integer path and shared identity miss in readPlainScalar."""
+    pos = source.index('is_WHITE_SPACE(ch)', source.index('function readPlainScalar('))
+    line, col = source.count('\n', 0, pos) + 1, pos - source.rfind('\n', 0, pos)
+    spans = {(proc, off // 4): count // 4 for proc, off, count in intervals(assembly, line, col)}
+    images = {}
+    for (proc, start), size in spans.items():
+        if proc not in images:
+            images[proc] = disassemble(assembly, proc)
+        ins = images[proc]
+        section = ins[start:start + size]
+        # The declaration's weak key must be live and identical to
+        # the just-loaded global. All guard failures reach the call.
+        target = re.fullmatch(r'ldur (x\d+), \[x\d+, #3\]', ins[start - 1]) if start else None
+        if not target:
+            continue
+        for i, op in enumerate(section):
+            if not re.fullmatch(r'cmp w\d+, #23', op) or i + 11 >= len(section):
+                continue
+            key = re.fullmatch(r'ldur (x\d+), \[x\d+, #3\]', section[i+2])
+            if not key or section[i+3] != f'cmp {key[1]}, #67' or section[i+5] != f'cmp {target[1]}, {key[1]}':
+                continue
+            branches = [re.fullmatch(rf'b\.{cond} #(-?\d+)', section[i+j])
+                        for j, cond in ((1, 'ne'), (4, 'eq'), (6, 'ne'))]
+            if not all(branches):
+                continue
+            misses = {start + i + j + int(b[1]) // 4 for j, b in zip((1, 4, 6), branches)}
+            if len(misses) != 1:
+                continue
+            miss = misses.pop()
+            if not any(s.startswith(('bl ', 'blr ')) for s in ins[miss:miss + spans.get((proc, miss), 0)]):
+                continue
+            # The tagged range check for the mask over 9 and 32.
+            branch = re.fullmatch(r'b\.lo #(-?\d+)', section[i+11])
+            if not branch or not section[i+9].endswith(', #18') or not section[i+10].endswith(', #124'):
+                continue
+            hit = start + i + 11 + int(branch[1]) // 4
+            mask = ins[hit:hit + spans.get((proc, hit), 0)]
+            path = [ins[start-1]] + section[:i+12] + mask
+            if (sum(s.startswith('lsr ') for s in mask) == 2
+                    and any(s.startswith('and ') and s.endswith(', #0x2') for s in mask)
+                    and not any(s.startswith(('bl ', 'blr ')) for s in path)):
+                return '\n'.join(path) + '\n'
+    raise ValueError(f'missing guarded integer predicate at {line},{col}')

@@ -141,13 +141,14 @@
   (push! (mut live) (.value item)) 0)
 
 (defn dispatch [(a (dyn Allocator)) (r Rule) (v Inputs) (site i64) (live (slice Value))
-                (args String) (trace Trace)] (-> String)
+                (args String) (body String) (trace Trace)] (-> String)
   ;; The guarded call itself can collect or unwind. A resolved target
   ;; replaces the cache in the call's live set, never on the miss edge.
   (if (c/present? (.resolve r))
       (check-call site [(get live 0) (root (.callee v))] c/FALLBACK)
       (check-call site live c/FALLBACK))
-  (let [hit (str/format a "({} {}{})" (apply a (.result r) v) (.receiver v) args)
+  (let [hit (if (= (.kind r) "inline") body
+                (str/format a "({} {}{})" (apply a (.result r) v) (.receiver v) args))
         miss (fallback a r v site live)]
     (str/format a "(if {} {} {})" (apply a (.guard r) v)
                 (instrument a (.hit trace) hit) (instrument a (.miss trace) miss))))
@@ -165,16 +166,24 @@
     (set! (.arity v) "0")
     (set! (.code v) code)
     (str/format a "(let (({} {})) {})" callee (apply a (.resolve r) v)
-                (dispatch a r v site [receiver cache] "" trace))))
+                (dispatch a r v site [receiver cache] "" "" trace))))
 
-(defn invoke [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
-              (target Operand) (args (slice Operand))
-              (padding i64) (pad String) (trace Trace)] (-> String)
+;;; An inline case supplies a body that uses the saved names. The
+;;; adapter must establish that this body implements the witnessed
+;;; function. Neither the callee nor its argument expressions may be
+;;; evaluated again. Charge the body the full effects of a guest call.
+(defn emit-call [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
+                 (target Operand) (args (slice Operand)) (padding i64) (pad String)
+                 (token Value) (body String) (trace Trace)] (-> String)
   (require (c/validate r))
-  (unless (and (= (.kind r) "invoke") (not (c/present? (.resolve r)))) (panic "expected an invoke case"))
+  (unless (and (= (.kind r) (if (= body "") "invoke" "inline"))
+               (not (c/present? (.resolve r)))) (panic "wrong case for ordinary call"))
   (let [(mut v) (zeroed Inputs) (mut live) (ArrayList::new [Value] a)
         (mut out) (StringBuilder::new a) (mut names) (StringBuilder::new a)]
     (push! (mut live) receiver)
+    (unless (= body "")
+      (push! (mut live) token)
+      (set! (.token v) (.id token)))
     (push-str! (mut out) "(let* (")
     (save! (mut out) (mut live) site target)
     (for [arg args]
@@ -193,6 +202,17 @@
       (when (c/present? (.pack r))
         (check-call site (slice live) (.effects (.pack r)))
         (set! (.packet v) (apply a (.pack r) v)))
-      (str/format! (mut out) ") {})" (dispatch a r v site (slice live) actuals trace)))
+      (str/format! (mut out) ") {})" (dispatch a r v site (slice live) actuals body trace)))
     (free! (mut live))
     (finish! (mut out))))
+
+(defn invoke [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
+              (target Operand) (args (slice Operand))
+              (padding i64) (pad String) (trace Trace)] (-> String)
+  (emit-call a r site code receiver target args padding pad (zeroed Value) "" trace))
+
+(defn inline-call [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
+                   (target Operand) (args (slice Operand)) (padding i64) (pad String)
+                   (token Value) (body String) (trace Trace)] (-> String)
+  (when (= body "") (panic "missing inline body"))
+  (emit-call a r site code receiver target args padding pad token body trace))

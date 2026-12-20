@@ -12,7 +12,7 @@ import subprocess as sp
 import sys
 import tempfile
 
-from arm import verify_invoice, verify_pair
+from arm import verify_invoice, verify_pair, verify_predicate
 from cir import comparison
 import refusals
 
@@ -72,8 +72,11 @@ def check_counters(name, counters):
         require(c['learned_hits'] == 2 and c['learned_misses'] == 1, c)
     elif name == 'calls':
         require(c['accessor'] == 1, c)
+    elif name == 'guards':
+        require(c['inline_hits'] == 14 and c['inline_misses'] == 3, c)
     elif name == 'yaml':
         require(c['fixed_hits'] >= 1000 and c['fixed_backing'] > 0, c)
+        require(c['inline_hits'] >= 1000 and c['inline_misses'] == 0, c)
     elif name == 'orders':
         require(c['learned_hits'] > 100 and c['learned_misses'] == 1, c)
     if name in ('yaml', 'changes'):
@@ -105,6 +108,7 @@ def verify(env, work, name, source, app=False):
         if mode == 'profile':
             for fragment in ('case-rule project fixed', 'case-rule project observed',
                              'case-rule checked sum', 'case-rule invoke method', 'case-rule invoke getter',
+                             'case-rule inline predicate', 'guard (%js-original? callee token)',
                              'case-rule invoke packed', 'pack on miss [collect] (vector callee receiver arguments)',
                              'target (%js-worker/u callee)', 'live left right', 'on throw unwind'):
                 require(fragment in result.stderr, f'missing rule description {fragment}')
@@ -117,12 +121,20 @@ def verify(env, work, name, source, app=False):
             require(matched, f'expected pair in {path}')
         if name == 'getters':
             require(('(%js-cached-getter ' in code) == (mode != 'off'), f'getter mode in {path}')
+        if name in ('guards', 'yaml'):
+            require(('(%js-original? ' in code) == (mode != 'off'), f'inline mode in {path}')
+            require(('(weak-cons ' in code) == (mode != 'off'), f'declaration token in {path}')
+            if name == 'guards' and mode != 'off':
+                require(code.count('(%js-original? ') == 1 and code.count('(weak-cons ') == 1,
+                        'effectful or defaulted predicate was inlined')
         if mode == 'on' and name in ('fields', 'yaml', 'invoice'):
             asm = run([work / 'toolchain/scheme-asm', scm, '--serial'], env).stdout
             receiver, slots = ('s', (0, 1)) if name == 'fields' else ('state', (10, 12))
             listing = (verify_invoice(asm, source.read_text()) if name == 'invoice'
                        else verify_pair(asm, source.read_text(), receiver, slots))
             (OUT / f'{name}.arm64').write_text(listing)
+            if name == 'yaml':
+                (OUT / 'predicate.arm64').write_text(verify_predicate(asm, source.read_text()))
             (OUT / f'{name}.s').write_text(asm)
             (OUT / f'{name}.scm').write_text(code)
         run([work / 'toolchain/drivers/scheme-aot', '--with-coil-js', scm, '-o', path], env)
@@ -159,6 +171,19 @@ def verify_options(env, work):
                 and 'case-rule ' not in result.stderr, f'failed to honor {mode}')
     bad = sp.run([*args, 'typo', *end], env=env, text=True, capture_output=True)
     require(bad.returncode != 0 and '--specialize on|off|profile' in bad.stderr, 'bad mode accepted')
+    guards = ROOT / 'tests/guards.js'
+    for flag in ('--no-opt', '--compact', '--preserve-frames'):
+        run([*args, 'profile', flag, guards, '-o', scm], env)
+        code = scm.read_text()
+        require('(define' in code and 'marker' in code and '(%js-original? ' not in code
+                and '(weak-cons ' not in code, f'inlining across {flag}')
+    # A script with a prelude uses the module graph's declaration path.
+    prelude, exe = work / 'prelude.js', work / 'graph'
+    prelude.write_text('void 0\n')
+    run([driver, '--prelude', prelude, '--specialize', 'profile', guards, '-o', exe], env)
+    proc = run([exe], dict(env, SCHEME_GC_STRESS='1'))
+    require(proc.stdout == run(['node', guards]).stdout, 'graph call results differ')
+    check_counters('guards', profile(proc.stderr, 'case'))
 
 
 def verify_scheme(env, work, hashes):

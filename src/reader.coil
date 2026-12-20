@@ -23,6 +23,9 @@
           (and (= arg "empty") (= role "choose"))
           (and (= arg "owner") (or (= role "load") (= role "choose"))))
       "checked" (or (= arg "left") (= arg "right"))
+      "inline" (or (= arg "callee")
+                   (and (= role "guard") (= arg "token"))
+                   (and (= role "miss") (or (= arg "receiver") (= arg "arguments"))))
       "invoke" (or (and (!= role "resolve") (or (= arg "callee") (= arg "arity")))
                    (and (or (= role "resolve") (= role "miss")) (or (= arg "receiver") (= arg "site")))
                    (and (= role "pack") (= arg "receiver"))
@@ -47,7 +50,7 @@
   new)
 
 (defn parse [(form Code)] (-> Rule)
-  (unless (and (p/code-list? form) (>= (len form) 3)) (p/error "expected (project|checked|invoke NAME clauses...)"))
+  (unless (and (p/code-list? form) (>= (len form) 3)) (p/error "expected (project|checked|invoke|inline NAME clauses...)"))
   (let [kind (word (get form 0)) (mut r) (zeroed Rule)]
     (set! (.kind r) kind)
     (set! (.name r) (word (get form 1)))
