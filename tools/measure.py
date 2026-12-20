@@ -82,7 +82,7 @@ def elapsed(cmd, env):
     return (perf_counter_ns() - start) / 1e6, p
 
 
-def application(work, env, name, rounds):
+def prepare_application(work, env, name):
     source = APPS / f'{name}-bundle.js'
     driver = js_toolchain.driver(env, 'coil-js')
     exe = work / name
@@ -102,27 +102,45 @@ def application(work, env, name, rounds):
     # Count zero retains module initialization, 256 audit inputs, output
     # and teardown. Report the whole interval, not a pure VM startup claim.
     startup_reference = audit(run(['node', source, '0']).stdout)
-    startup, batches, cpu = {}, {}, {}
-    engines = [('coil', [exe, '-']), ('node', ['node', source])]
-    for i in range(rounds):
-        for engine, cmd in (engines if i % 2 == 0 else reversed(engines)):
-            ms, p = elapsed([*cmd, '0'], env)
-            require(audit(p.stdout) == startup_reference, 'bad startup result')
-            startup.setdefault(engine, []).append(ms)
-            samples, used = timings(cmd, env, expected)
-            batches.setdefault(engine, []).append(samples)
-            cpu.setdefault(engine, []).append(used)
-    scores = {}
-    for key, series in batches.items():
-        scores[key] = dict(startup_audit_ms=distribution(startup[key]),
-                           process_cpu_ms=distribution(cpu[key]),
-                           warm_batch_ms=distribution([median(v) for v in series]), batches=series)
     result = dict(bundle_sha256=digest(source), records=256, checksum=expected.splitlines()[-1],
                   count=COUNT, build_ms=build_ms, native_text=section(exe),
-                  executable_bytes=exe.stat().st_size, collections=gc, profile=counters, **scores)
-    print(name, 'batch ms', {e: data['warm_batch_ms']['median'] for e, data in scores.items()},
-          'checks passed', flush=True)
-    return result
+                  executable_bytes=exe.stat().st_size, collections=gc, profile=counters)
+    launches = [('coil', [exe, '-']), ('node', ['node', source])]
+    return result, launches, expected, startup_reference
+
+
+def applications(work, env, rounds):
+    # Finish all compiles before timing. Rotate workload position and
+    # alternate the first engine so a busy interval doesn't systematically
+    # affect just one workload or implementation.
+    plans = {name: prepare_application(work, env, name) for name in WORKLOADS}
+    for i in range(rounds):
+        start = i % len(WORKLOADS)
+        for name in WORKLOADS[start:] + WORKLOADS[:start]:
+            result, engines, expected, startup_reference = plans[name]
+            for engine, cmd in (engines if i % 2 == 0 else reversed(engines)):
+                ms, p = elapsed([*cmd, '0'], env)
+                require(audit(p.stdout) == startup_reference, f'bad startup result from {cmd}')
+                samples, used = timings(cmd, env, expected)
+                series = result.setdefault(engine, dict(startup=[], cpu=[], batches=[]))
+                series['startup'].append(ms)
+                series['cpu'].append(used)
+                series['batches'].append(samples)
+        print('verified round', i+1, 'of', rounds, flush=True)
+    results = {}
+    for name, (result, engines, _, _) in plans.items():
+        warm = {}
+        for engine, _ in engines:
+            series = result[engine]
+            warm[engine] = [median(v) for v in series['batches']]
+            result[engine] = dict(startup_audit_ms=distribution(series['startup']),
+                                  process_cpu_ms=distribution(series['cpu']),
+                                  warm_batch_ms=distribution(warm[engine]), batches=series['batches'])
+        result['paired_warm_ratio'] = distribution([a/b for a, b in zip(warm['coil'], warm['node'])])
+        results[name] = result
+        print(name, 'batch ms', {e: median(samples) for e, samples in warm.items()},
+              'checks passed', flush=True)
+    return results
 
 
 def tier(runs):
@@ -182,7 +200,7 @@ def tier(runs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--rounds', type=int, default=7)
+    parser.add_argument('--rounds', type=int, default=18)
     parser.add_argument('--processes', type=int, default=11)
     parser.add_argument('--only', choices=['apps', 'tier'])
     args = parser.parse_args()
@@ -202,7 +220,8 @@ def main():
         with tempfile.TemporaryDirectory(dir=OUT) as tmp:
             work = Path(tmp)
             env, report['toolchain'] = js_toolchain.prepare(work)
-            report['apps'] = {name: application(work, env, name, args.rounds) for name in WORKLOADS}
+            report['rounds'] = args.rounds
+            report['apps'] = applications(work, env, args.rounds)
     if args.only != 'apps':
         report['tier'] = tier(args.processes)
     report['load_after'] = os.getloadavg()
