@@ -1,54 +1,48 @@
 # Coil Dynamic
 
-Build a reusable way to specialize dynamic language operations above CIR. Start with JavaScript on Coil's existing AOT path. The first question is whether a language author can describe an ordinary property read once and have the compiler share its checks across an expression.
+Coil Dynamic specializes operations while the frontend can still tell which receiver, key, call target and source location each operand belongs to. The JavaScript client uses it in optimized AOT builds. The [Scheme example](examples/scheme.coil) uses the same rule reader. A separate [CIR adapter](cir/src/fields.coil) lets a native compiler consume a checked field plan directly.
 
-The [planner](src/plan.coil) runs inside the [Coil JS frontend](../coil-js/src/js/specialize.coil). It accepts offsets certified at function entry or learned at a site in an AOT program. See the [implementation plan](PLAN.md) and [first experiment](FIRST-EXPERIMENT.md).
+## Try it
 
-On Apple Silicon macOS, place this directory beside `coil-js` and `coil-scheme`. Follow the [JS build instructions](../coil-js/bench/js/README.md) and put `coil`, Node, and LLVM's `llvm-mc` on your path.
+Use Apple Silicon macOS for the linked checks. Keep `coil-dynamic`, `coil-js`, `coil-scheme` and `hl` beside one another. Install Coil and the [Coil JS prerequisites](../coil-js/bench/js/README.md), with Node, Python 3 and LLVM’s `llvm-mc` on `PATH`. The first application check fetches and bundles its pinned inputs if they are missing.
 
 ```sh
 coil test
-python3 tools/check.py --apps
-../coil-js/coil-js --specialize profile examples/observed.js -o build/observed
-build/observed
+python3 -B tools/check.py --apps
+../coil-js/coil-js --specialize profile examples/invoice.js -o build/invoice
+build/invoice
 ```
 
-The last program prints 1600. Its first read learns both offsets, then 99 attempts hit. Profiling writes counts to standard error. Omit `--apps` to run just the small programs. The checks leave the Scheme expansion, assembly, paired disassembly and build identities under `build/check` for inspection.
+[The invoice program](examples/invoice.js) prints `15 15` and then `852`. The last input changes the credit from a number to a string. The layout still matches. The addition guard fails, so generic JS addition concatenates `8` and `"5"`. The method appends its fee of `2`.
 
-## What the language author writes
+Profile mode writes rule definitions and paired source sites to standard error at compile time, then counters at run time. Use `--specialize on` for normal optimized builds and `--specialize off` to exercise the generic implementation. The checker runs all three modes. Omit `--apps` to skip npm workloads or use `--all-apps` to check all ten bundles.
 
-Consider `s.position === s.lineStart` in a parser. A property cache can answer each lookup separately. A compiler that knows the layout of `s` can check it once, load both fields directly, and then compare the results. A getter for `position` might change `lineStart`, so that shortcut requires evidence that both are ordinary data properties.
+## Why JavaScript needs this
 
-Here is the proposed interface in pseudocode. The language author describes one operation and its cases. The optimizer discovers where it can combine them.
+Consider `o.record(o.debit + o.credit)`. The program must save the method **before** reading the operands. Reading `debit` can invoke a getter that changes `credit`. Converting either operand to a primitive can run more guest code. If the operation throws after one of those effects, retrying the expression can run that effect twice.
 
-```text
-operation GetNamed(receiver, key, site)
-    fallback JS.getName(receiver, site)
+The JS frontend can still issue a short path for ordinary data. It checks a layout once for the pair, loads both fields from their current storage, and checks the values before using integer addition. The same call rule guards the saved function and invokes its compiled closure directly. Every miss resumes at the first operation that has yet to run. Scheme handles rooting and exception transfer.
 
-    case OwnData(plan)
-        require ordinaryDataSlot(plan, key) as slot
-        guard matchesLayoutAndStorage(receiver, plan) as layout
-        return loadSlot(receiver, layout, slot)
-```
+The same principle applies to a global like `is_WHITE_SPACE(ch)` in a parser. The declaration can be simple enough to inline while the name is still replaceable. After the ordinary lookup and argument evaluation, the compiler can test the saved function against a weak reference to the declaration. On a match, testing one bit can answer the question. On a miss, the saved function gets the saved argument.
 
-The JS adapter checks that the plan covers this key, descriptor kind and slot. The runtime guard connects that plan to the current receiver and storage. The result is a reusable fact on the successful edge. A fact about layout says where to read. The value in the slot still needs its own type check.
+This explains a difference from a Scheme numeric operation that already knows its operand types or a Clojure record read with a known representation. Once a frontend lowers each JS step to an opaque runtime call, even an excellent native backend has little evidence for sharing work across those calls. The useful information is a fact about **this receiver on this control-flow path**. It can be narrower and cheaper than inferring types for a whole program.
 
-In the first implementation a failed guard runs the original compiled operations, which retain their own caches, source locations and exception behavior. Only the miss path needs to fetch the individual cache records. If the compiler already knows the necessary facts, the same case needs no new guard.
+## Where to look
 
-## Ownership
-
-| Component | Responsibilities |
+| Concern | Implementation |
 | --- | --- |
-| Language adapter | Operation semantics, value representation, legal guards, layout and prototype rules, slow calls, rooting and exception conventions |
-| Coil Dynamic | Keep operation identities until specialization, track facts by value and control path, select cases, share guards, preserve evaluation order and construct exits |
-| CIR and Stogir | Compile ordinary typed operations, branches, loads, calls and cold blocks to native code |
-| Guest runtime or metaprogram | Collect feedback, decide when to compile, publish entry addresses and keep active code alive |
+| Field coverage, effect invalidation, live values and exits | [Planner](src/plan.coil) and [flow checks](src/flow.coil) |
+| Operation definitions and validation | [Reader](src/reader.coil), [cases](src/cases.coil) and [JS definitions](../coil-js/src/js/operations.cases) |
+| Assignment of source identities, runtime evidence and the call ABI | [JS adapter](../coil-js/src/js/specialize.coil) and [primitive contracts](../coil-js/engine/contracts.coil) |
+| Lowering to ordinary control flow | [Scheme](src/scheme.coil) and [native CIR](cir/src/fields.coil) |
+| Shape learning and accessor lookup | [JS object runtime](../coil-js/src/runtime/objects.cc) |
+| Inlining through mutable function bindings | [Predicate recognition](../coil-js/src/js/numtests.coil) and [declaration capture](../coil-js/src/js/stmt.coil) |
+| Compilation cost and safe entry lifetime | [Standalone guest](tier/src/main.coil) and [site policy](tier/src/site.coil) |
 
-Keep a single generic implementation of each operation. Initially that is the existing [Coil JS runtime](../coil-js/src/runtime/objects.cc). A checked language definition can take over an operation after its behavior is verified. AOT and JIT may supply different evidence to the same case. Neither needs to change how the Coil compiler binds names.
+Read [how to add a case](CASES.md), [the first field experiment](FIRST-EXPERIMENT.md), [the implementation plan](PLAN.md) and [measurements](RESULTS.md). Run `python3 -B tools/measure.py` to reproduce the application and compilation-cost measurements. Use `python3 -B tools/profile_sites.py` for macOS sampling by guest source location. The JS path uses no runtime compiler. The separate CIR experiment tests the cost and lifetime of a single version.
 
-## What we can reuse
+## Design sources
 
-- [JSL](../aot-kit-gradual/docs/JSL.md) has executable abstract operations, named exits and explicit links to specification clauses. Keep the idea of [checking effect claims after lowering](../aot-kit-gradual/src/jsl_lower.coil). Its partial definitions document missing semantics, so importing the library wholesale would risk regressions.
-- [The earlier tree traversal analysis](../aot-take-2-reusable-2026-09-23/OPTIMIZATION-PLAN.md) explains why a safe load inside a generic getter can leave the caller with too little information. Keep symbolic keys and the successful guard visible to the caller.
-- [Coil JS primitives](../coil-js/engine/js.prims) already implement the layout and field operations needed for the first experiment. [The dynamic JIT prototype](../dyn-jit-poc/src/jit.coil) shows how to use CIR branches to recover live values at an exit.
-- [SpiderMonkey CacheIR](https://source.firefox.dev/docs/js/cacheir.html) separates reusable operations from site data. [V8 Maglev](https://v8.dev/blog/maglev) tracks facts learned from checks and discards unstable ones after effects. [JavaScriptCore B3](https://webkit.org/blog/5852/introducing-the-b3-jit-compiler/) shows how a backend can make frequent exits cheaper if ordinary branches become expensive.
+- [JSL](../aot-kit-gradual/docs/JSL.md) made abstract operations, effects and exits explicit. The [JSL lowerer](../aot-kit-gradual/src/jsl_lower.coil) motivates checking effects after lowering. Coil Dynamic keeps the existing language runtime as its complete fallback.
+- [The earlier traversal experiment](../aot-take-2-reusable-2026-09-23/OPTIMIZATION-PLAN.md) illustrates why specializing inside a generic accessor can leave its caller without a reusable fact. [The dynamic JIT prototype](../dyn-jit-poc/src/jit.coil) demonstrates explicit exits in CIR.
+- [SpiderMonkey CacheIR](https://source.firefox.dev/docs/js/cacheir.html) separates operation definitions from site data. [V8 Maglev](https://v8.dev/blog/maglev) tracks guard facts and their lifetimes. [JavaScriptCore B3](https://webkit.org/blog/5852/introducing-the-b3-jit-compiler/) describes options for more specialized exits if ordinary cold branches become expensive.

@@ -1,59 +1,61 @@
-# Implementation plan
+# Implementation plan and decisions
 
-**First decision** — can we share a layout check across two reads in real AOT code while preserving the behavior of every miss? [Run this experiment first](FIRST-EXPERIMENT.md). Use the result to decide how much infrastructure to build.
+**Decision** — keep guest operations visible above CIR until the frontend has shared whatever it can prove. Lower the successful case and the original fallback to ordinary control flow. Use runtime observations as data in AOT programs. Any policy for compiling or selecting a new entry belongs in the guest.
+
+The [authoring guide](CASES.md) covers the interface. The [measurements](RESULTS.md) document what the workloads exercise and the decision about tiering.
 
 ## 1. Share a check for known fields
 
-- [x] Confirm a reproducible local build of the JS frontend and Scheme engine. The [Scheme manifest](../coil-scheme/core/Coil.toml) pins the standalone [Stogir](../coil-stogir-declarative/README.md) repository.
-- [x] Capture a small property-read fixture and the corresponding expression in `js-yaml`. Retain the source locations, the primitive operations and the emitted machine code.
-- [x] Implement a small Coil library here. Give it ordered operations, receiver identities, evidence for a case, and the points to resume on failure. Have it return a checked plan that the JS adapter can lower through existing Scheme primitives.
-- [x] Start with two adjacent reads on the same unmodified receiver. Reuse a validated layout token. Keep the original operations on the cold path.
-- [x] Demonstrate a rejected plan and an explanation of which fact was missing. Confirm that a different pair of field names works through the same rule.
+- [x] Pin the standalone backend in [Scheme core](../coil-scheme/core/Coil.toml) and build the JS frontend, Scheme assembler and matching runtimes on macOS.
+- [x] Capture a field fixture and the corresponding expression in the js-yaml parser, with source locations, Scheme, assembly and disassembled ARM64 words.
+- [x] Check receiver identity, symbolic keys, source sites, descriptor coverage and slot ordinals before emitting unchecked loads.
+- [x] Emit one layout decision and one storage choice. On a miss execute both original operations in order.
+- [x] Reject unsupported plans and verify a second pair of field names, observable effects, GC safety and the linked code.
 
-**Done when** the paired reads pass the [behavior and code generation checks](FIRST-EXPERIMENT.md#acceptance-checks) in a linked program. If assembly improves and the application does not, profile the remaining work before expanding scope.
+**Outcome** — [the first experiment](FIRST-EXPERIMENT.md) verifies both storage arms. YAML uses backing storage for the hot pairs, so testing only a small inline object would have missed the important case.
 
 ## 2. Let runtime observations supply layouts in AOT code
 
-- [x] Exercise `o.x + o.y` with objects coming from `JSON.parse`, where the compiler cannot rely on a visible constructor.
-- [x] Keep the symbolic keys and a separate identity for each source site. Let a cold helper inspect one ordinary receiver's descriptors for both keys without invoking getters. Store a validated plan in runtime-owned data.
-- [x] On a hit, guard the receiver and storage once and use the recorded offsets. AOT can load offsets from the plan. Only a compiler with a proven or guarded constant layout can bake them into instructions.
-- [x] Bound the number of plans and use the generic path for unstable sites. Count successful plans, misses by reason and time in fallback code.
+- [x] Exercise `o.x + o.y` on input from `JSON.parse`.
+- [x] Learn both offsets together without reading property values. Keep traced property sites and immediate offsets in a private vector.
+- [x] Share the guard while selecting the current storage owner. A table index and a constant slot have distinct contracts.
+- [x] Bound the inspection budget and test changing shapes, accessors, reentry and disabled sites. Instrument outcomes and completed fallback time separately from normal builds.
 
-**Done when** the same case from step 1 works for unseen input layouts, survives changes between calls and converges to a bounded fallback for diverse inputs. A missing property stays generic until the adapter can validate the whole prototype chain.
+**Outcome** — `orders` exercises a layout learned at runtime for `quantity` and `cents`. No machine code needs to change. A missing property stays generic because an inherited value may appear later.
 
 ## 3. Compose reads, arithmetic and calls
 
-- [ ] Add a case for exact small-integer addition. On tag or range failure, run generic addition with the two values already read. Extend to floating point only with tests for signed zero, NaN and representation changes.
-- [ ] Add a guarded call case. For `o.m(arg())`, save the callee and receiver before evaluating the argument. If the argument changes `o.m`, the call must still use the saved function and the original receiver.
-- [ ] Track live values and their representations at every exit. Give a thrown exception its own continuation. Use compiled slow blocks and Scheme's existing root spill and reload machinery first.
-- [ ] Check the lowered operations against their declared effects. Reject an unchecked load without a dominating guard, a stale memory fact or a derived pointer used across a moving collection.
+- [x] Check both integer tags and the exact JS sum range. Generic addition receives the saved values on failure.
+- [x] Save a method before its arguments. Verify replacement, noncallables, proxies, throws, reentry and moving collections.
+- [x] Track live representations at normal and exceptional exits. Invalidate mutable facts after guest calls and reject a derived pointer across collection.
+- [x] Inspect the complete [invoice](examples/invoice.js) path in ARM64. Reject missing proofs, wrong operand roles, inconsistent slot kinds and unexpected effects in the primitive definitions.
+- [x] Use workload traces to extend the call rule to cached getters and wide calls. Construct the large-argument packet on a miss.
+- [x] Map macOS samples to guest source locations. Inline tiny global predicates under a weak identity guard and check the hit and miss paths in the parser's ARM64.
 
-**Done when** forced failures at every exit preserve results, exceptions, the order and count of observable effects, and live references under collection. Inspect one complete read–add–call example for redundant guards and unnecessary boxing.
+**Outcome** — The getter rule reloads the current descriptor and keeps the original receiver. The wide-call rule covers functions such as the parser's five-argument `composeNode` and nine-argument `storeMappingPair`. Floating-point arithmetic and user-defined conversions keep their full guest semantics.
 
-## 4. Extract the language authoring interface
+## 4. Extract the language interface
 
-- [ ] Turn the cases exercised above into a small declarative surface using a Coil reader. Keep the compiler library usable directly. Separate site data from rule definitions.
-- [ ] Derive the generic path, specialized case, effect checks and diagnostic dump from the same operation description. A generic path can delegate to an existing language runtime.
-- [ ] Try a second client, such as a guarded Scheme numeric call or Clojure record access. Move any JavaScript-specific assumption found in the shared library back to its adapter.
+- [x] Implement the `.cases` reader and typed operation descriptions. Derive control flow, diagnostics and checks from the same terms.
+- [x] Separate rule descriptions from runtime sites, layouts and language-specific calling conventions.
+- [x] Build a standalone [Scheme comparison](examples/numbers.cases) and inspect its guarded CIR paths and fallback.
+- [x] Extract [direct native field lowering](cir/src/fields.coil) into an optional package. Test constant offsets, private table offsets and several tagged index encodings.
 
-**Done when** a second language can add an operation without changing the shared optimizer or Stogir. Document its definition, the accepted facts, generated CIR and a failed guard.
+**Outcome** — The common package has no dependency on the JS runtime or Stogir. The optional CIR package carries its own backend pin. Neither requires a change to the Coil compiler.
 
 ## 5. Decide when JIT compilation earns its cost
 
-- [ ] Compare the cost of loading a runtime plan with the work that specialization can remove. Estimate the calls required to recover compilation time. Include startup, generated bytes and retained compiler memory.
-- [ ] If justified, snapshot the operations and hot site data, compile a bounded number of versions through CIR, and revalidate assumptions before publication. Use the [Clojure tier](../coil-clojure/src/compiler/tier.coil) as a reference for keeping compiler work separate from the live heap.
-- [ ] Let the guest runtime select an entry through a data cell, back off after repeated failures and retain active code until safe to release. Avoid persisting raw heap addresses or shape IDs between processes.
+- [x] Compare two self-contained CIR entries, one loading a table and one with fixed offsets. Include translation, compilation, mapping, code size, heap, resident memory and an estimate of calls needed for amortization.
+- [x] In an isolated [guest policy](tier/src/site.coil), compile from a pointer-free snapshot, check it again before publication, leave active code mapped until its last return, and stop after repeated misses.
+- [x] Test the complete routed call separately from the optimistic cost of the two leaf entries. Keep the JS AOT path independently usable.
 
-**Done when** a held-out workload benefits after compilation costs and the AOT path remains independently useful. Consider dedicated backend guard metadata only if profiling identifies cold blocks, spills or recovery data as a bottleneck.
+**Decision** — Keep per-pair JIT compilation out of Coil JS. A whole function or loop that can remove several checks and calls per entry is the next candidate if profiles show enough repeated work. Require a benefit on a held-out application after charging compilation, dispatch and retained memory. A change to CIR or Coil's JIT needs evidence of a specific backend limitation.
 
-## Decisions to keep explicit
+## Next experiment proposed by the profiles
 
-| Event | What the optimizer may retain |
-| --- | --- |
-| Same-layout field write | A proven layout may survive. Drop cached values for every slot the write may alias. |
-| Unknown guest call | Drop assumptions about mutable objects the call could reach. Already evaluated values remain available. |
-| Moving collection | Retain logical facts that remain true. Reload roots and recompute derived addresses. |
-| Merge of paths | Retain facts valid on every incoming path. A successful guard alone cannot justify a load after a miss rejoins. |
-| Throw | Transfer to the current exception handler. Never retry the operation as a cache miss. |
+Start with the `removeEmpty` loop in Changes. It tests `array[i]` and can read it again as the argument to `ret.push`. [The primitives](../coil-js/engine/js.prims) already have fast indexed loads and guarded pushes. [The loop optimizer](../coil-js/src/js/loops.coil) can reserve space for some numeric appends. The opportunity is to share the input checks while carrying a tagged value, which may be a string or an object.
 
-Start with conservative invalidation. Add precision only for a measured case with a corresponding correctness test.
+1. Prove a dense ordinary input, an in-bounds integer index, a fresh destination distinct from the input and the original `push` on a protected prototype chain. Refuse an accessor or proxy. The existing `%js-dense-prefix` check permits holes. A hole may read from a prototype and must exit before an unchecked load can be used as a JS value.
+2. Keep the tested element as a live tagged value. Reuse it only if the method lookup was effect free. Preserve the write barrier when storing it. A growth allocation can move both buffers. Reload them through roots before the next iteration.
+3. On a failed entry guard run the original loop. On an exit after an append resume at the next iteration. Preserve the current index and partial result. A missed check cannot replay a getter or append.
+4. Check holes, inherited elements, mutation of `Array.prototype.push`, reentry and collection during growth. Inspect the generated loop for repeated checks. Use `tokenize` as a second case, and require independent evidence before adding a runtime compiler for the loop.
