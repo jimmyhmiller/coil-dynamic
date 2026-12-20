@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+from select import select
 from struct import unpack_from
 import subprocess as sp
 import tempfile
@@ -152,17 +153,26 @@ def profile(name, env, work):
     rows = locations(exe.read_bytes(), bundle)
     expected = audit(run(['node', bundle, str(COUNT)]).stdout)
     report = work / f'{name}.sample'
-    with tempfile.TemporaryFile(mode='w+') as output:
-        with sp.Popen([exe, '-', str(COUNT)], stdout=output, env=env) as proc:
-            try:
-                run(['/usr/bin/sample', str(proc.pid), str(SECONDS), str(INTERVAL_MS), '-file', report])
-                require(proc.wait(timeout=180) == 0, f'{name} failed')
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-        output.seek(0)
-        require(audit(output.read()) == expected, f'bad output for {name}')
+    with sp.Popen([exe, '-', str(COUNT)], stdout=sp.PIPE, text=True, env=env) as proc:
+        try:
+            # Wait for audit output. Attaching in dyld can spend most of
+            # the sample window waiting for the Scheme worker to start.
+            require(select([proc.stdout], [], [], 60)[0] and proc.poll() is None,
+                    f'{name} did not reach its audit')
+            cmd = ['/usr/bin/sample', str(proc.pid), str(SECONDS), str(INTERVAL_MS), '-file', report]
+            with sp.Popen(cmd, stdout=sp.DEVNULL) as sampler:
+                try:
+                    output, _ = proc.communicate(timeout=180)
+                    require(sampler.wait(timeout=30) == 0, f'sampling {name} failed')
+                finally:
+                    if sampler.poll() is None:
+                        sampler.kill()
+            require(proc.returncode == 0 and audit(output) == expected, f'bad output for {name}')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
     counts = summarize(leaves(report.read_text()), rows)
+    require(counts['worker_samples'] >= 1000, f'too few worker samples for {name}')
     print(name, counts['mapped'], 'of', counts['worker_samples'], list(counts['functions'].items())[:4],
           flush=True)
     return dict(bundle_sha256=digest(bundle), executable_sha256=digest(exe), **counts)
