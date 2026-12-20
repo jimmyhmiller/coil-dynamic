@@ -4,20 +4,20 @@
 
 ## 1. Share a check for known fields
 
-- [ ] Confirm a reproducible local build of the JS frontend and Scheme engine. The [Scheme manifest](../coil-scheme/core/Coil.toml) in this checkout still names `coil/src/native-backend`, which moved to [Stogir](../coil-stogir-declarative/README.md). Check the current dependency before building a candidate. The existing binaries suffice for inspecting the example.
-- [ ] Capture a small property-read fixture and the corresponding expression in `js-yaml`. Retain the source locations, the primitive operations and the emitted machine code.
-- [ ] Implement a small Coil library here. Give it ordered operations, receiver identities, evidence for a case, and the points to resume on failure. Have it return a checked plan that the JS adapter can lower through existing Scheme primitives.
-- [ ] Start with two adjacent reads on the same unmodified receiver. Reuse a validated layout token. Keep the original operations on the cold path.
-- [ ] Demonstrate a rejected plan and an explanation of which fact was missing. Confirm that a different pair of field names works through the same rule.
+- [x] Confirm a reproducible local build of the JS frontend and Scheme engine. The [Scheme manifest](../coil-scheme/core/Coil.toml) pins the standalone [Stogir](../coil-stogir-declarative/README.md) repository.
+- [x] Capture a small property-read fixture and the corresponding expression in `js-yaml`. Retain the source locations, the primitive operations and the emitted machine code.
+- [x] Implement a small Coil library here. Give it ordered operations, receiver identities, evidence for a case, and the points to resume on failure. Have it return a checked plan that the JS adapter can lower through existing Scheme primitives.
+- [x] Start with two adjacent reads on the same unmodified receiver. Reuse a validated layout token. Keep the original operations on the cold path.
+- [x] Demonstrate a rejected plan and an explanation of which fact was missing. Confirm that a different pair of field names works through the same rule.
 
 **Done when** the paired reads pass the [behavior and code generation checks](FIRST-EXPERIMENT.md#acceptance-checks) in a linked program. If assembly improves and the application does not, profile the remaining work before expanding scope.
 
 ## 2. Let runtime observations supply layouts in AOT code
 
-- [ ] Exercise `o.x + o.y` with objects coming from `JSON.parse`, where the compiler cannot rely on a visible constructor.
-- [ ] Keep the symbolic keys and a separate identity for each source site. Let a cold helper inspect one ordinary receiver's descriptors for both keys without invoking getters. Store a validated plan in runtime-owned data.
-- [ ] On a hit, guard the receiver and storage once and use the recorded offsets. AOT can load offsets from the plan. Only a compiler with a proven or guarded constant layout can bake them into instructions.
-- [ ] Bound the number of plans and use the generic path for unstable sites. Count successful plans, misses by reason and time in fallback code.
+- [x] Exercise `o.x + o.y` with objects coming from `JSON.parse`, where the compiler cannot rely on a visible constructor.
+- [x] Keep the symbolic keys and a separate identity for each source site. Let a cold helper inspect one ordinary receiver's descriptors for both keys without invoking getters. Store a validated plan in runtime-owned data.
+- [x] On a hit, guard the receiver and storage once and use the recorded offsets. AOT can load offsets from the plan. Only a compiler with a proven or guarded constant layout can bake them into instructions.
+- [x] Bound the number of plans and use the generic path for unstable sites. Count successful plans, misses by reason and time in fallback code.
 
 **Done when** the same case from step 1 works for unseen input layouts, survives changes between calls and converges to a bounded fallback for diverse inputs. A missing property stays generic until the adapter can validate the whole prototype chain.
 

@@ -2,7 +2,18 @@
 
 Build a reusable way to specialize dynamic language operations above CIR. Start with JavaScript on Coil's existing AOT path. The first question is whether a language author can describe an ordinary property read once and have the compiler share its checks across an expression.
 
-**Status** — design and experiment plan. Start with the [implementation plan](PLAN.md) and the [first experiment](FIRST-EXPERIMENT.md). There is no compiler to build here yet.
+The [planner](src/plan.coil) runs inside the [Coil JS frontend](../coil-js/src/js/specialize.coil). It accepts offsets certified at function entry or learned at a site in an AOT program. See the [implementation plan](PLAN.md) and [first experiment](FIRST-EXPERIMENT.md).
+
+On Apple Silicon macOS, place this directory beside `coil-js` and `coil-scheme`. Follow the [JS build instructions](../coil-js/bench/js/README.md) and put `coil`, Node, and LLVM's `llvm-mc` on your path.
+
+```sh
+coil test
+python3 tools/check.py --apps
+../coil-js/coil-js --specialize profile examples/observed.js -o build/observed
+build/observed
+```
+
+The last program prints 1600. Its first read learns both offsets, then 99 attempts hit. Profiling writes counts to standard error. Omit `--apps` to run just the small programs. The checks leave the Scheme expansion, assembly, paired disassembly and build identities under `build/check` for inspection.
 
 ## What the language author writes
 

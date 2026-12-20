@@ -1,0 +1,77 @@
+;;; A layout describes the checks a language adapter can actually emit.
+;;; Its fields are the ones certified by the guard, never all fields
+;;; seen in a candidate constructor. Names and receivers are SSA identities
+;;; supplied by the client, not references into a guest heap.
+(module dynamic.plan)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+
+(defstruct Field [(key String) (index i64)])
+(defstruct Read [(subject String) (key String) (site i64)])
+(defstruct Projection [(read Read) (index i64)])
+(defstruct Batch [(token String) (subject String) (loads (ArrayList Projection))])
+
+;;; Facts are valid on one successful path. A call into unknown guest
+;;; code can change both the layout and the contents of reachable values.
+;;; A collector can move objects even when the guest observes no mutation.
+(const WRITE 1)
+(const RESHAPE 2)
+(const GUEST 4)
+(const COLLECT 8)
+(const THROW 16)
+(const LAYOUT (| RESHAPE GUEST))
+(const VALUE (| LAYOUT WRITE))
+(const ADDRESS (| LAYOUT COLLECT))
+
+(defn survives? [(dependencies i64) (effects i64)] (-> bool)
+  (= (& dependencies effects) 0))
+
+(defn find-field [(fields (slice Field)) (key String)] (-> i64)
+  (block :answer
+    (for [field fields]
+      (when (= (.key field) key) (return-from :answer (.index field))))
+    -1))
+
+;;; A batch has one entry and one miss edge, before the first operation.
+;;; The adapter supplies a contiguous sequence of plain reads. It must
+;;; terminate the sequence before any other observable operation.
+(defn batch [(a (dyn Allocator)) (subject String) (token String)
+             (fields (slice Field)) (reads (slice Read))] (-> (Result Batch String))
+  (block :answer
+    (when (or (= subject "") (= token ""))
+      (return-from :answer (Err "missing layout evidence")))
+    (when (< (len reads) 2) (return-from :answer (Err "fewer than two reads")))
+    ;; Validate before allocating the result. Allocator ownership transfers
+    ;; to the caller only on success, including outside an arena.
+    (for [i (range 0 (len reads))]
+      (let [read (get reads i) index (find-field fields (.key read))]
+        (unless (= subject (.subject read)) (return-from :answer (Err "different receivers")))
+        (when (< (.site read) 0) (return-from :answer (Err "missing read site")))
+        (when (< index 0) (return-from :answer (Err "field not covered by guard")))
+        (for [field fields]
+          (when (and (= (.key field) (.key read)) (!= (.index field) index))
+            (return-from :answer (Err "key has conflicting slots")))
+          (when (and (= index (.index field)) (!= (.key read) (.key field)))
+            (return-from :answer (Err "different keys share a slot"))))
+        (for [j (range 0 i)]
+          (when (= (.site read) (.site (get reads j)))
+            (return-from :answer (Err "duplicate read site"))))))
+    (let [(mut loads) (ArrayList::new [Projection] a)]
+      (for [read reads]
+        (push! (mut loads) (Projection :read read :index (find-field fields (.key read)))))
+      (Ok (Batch :subject subject :token token :loads loads)))))
+
+;;; A runtime guard checks all the keys together. In this form an index
+;;; names the offset *in the guarded table* rather than a fixed object
+;;; offset. The adapter keeps one site per source read, even on repeated
+;;; keys. A hit on a repeated key may reuse the first certified offset.
+(defn observed [(a (dyn Allocator)) (subject String) (token String) (reads (slice Read))]
+  (-> (Result Batch String))
+  (let [(mut keys) (ArrayList::new [Field] a)]
+    (for [i (range 0 (len reads))]
+      (let [key (.key (get reads i))]
+        (when (< (find-field (slice keys) key) 0)
+          (push! (mut keys) (Field :key key :index i)))))
+    (let [result (batch a subject token (slice keys) reads)]
+      (free! (mut keys))
+      result)))

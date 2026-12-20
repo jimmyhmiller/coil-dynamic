@@ -1,0 +1,49 @@
+(module dynamic.plan-test)
+(import "coil.alloc" :use [malloc-allocator])
+(import "dynamic.plan" :as p :use [Field Read])
+
+(defn probe [(receiver String) (name String) (site i64)] (-> (Result p/Batch String))
+  (p/batch (malloc-allocator) "r" "guard"
+    [(Field :key "x" :index 4) (Field :key "y" :index 2)]
+    [(Read :subject "r" :key "x" :site 1) (Read :subject receiver :key name :site site)]))
+
+(deftest validate-ordered-projections
+  (match (probe "r" "y" 2)
+    (Ok [b]
+      (assert-eq (.index (get (.loads b) 0)) 4)
+      (assert-eq (.index (get (.loads b) 1)) 2)
+      (let [(mut loads) (.loads b)] (free! (mut loads)) 0))
+    (Err [_] (assert false)))
+  (assert (match (probe "q" "y" 2) (Err [s] (= s "different receivers")) (_ false)))
+  (assert (match (probe "r" "z" 2) (Err [s] (= s "field not covered by guard")) (_ false)))
+  (assert (match (probe "r" "x" 1) (Err [s] (= s "duplicate read site")) (_ false)))
+  (assert (match (probe "r" "x" 3)
+            (Ok [b] (let [(mut loads) (.loads b)] (free! (mut loads)) true))
+            (_ false))))
+
+(deftest validate-evidence
+  (let [a (malloc-allocator)
+        x (Read :subject "r" :key "x" :site 1)
+        y (Read :subject "r" :key "y" :site 2)
+        slot (Field :key "x" :index 0)]
+    (assert (match (p/batch a "r" "" [slot] [x y])
+              (Err [s] (= s "missing layout evidence")) (_ false)))
+    (assert (match (p/batch a "r" "tag" [slot (Field :key "y" :index 0)] [x y])
+              (Err [s] (= s "different keys share a slot")) (_ false)))
+    (assert (match (p/batch a "r" "tag" [slot (Field :key "x" :index 1)] [x y])
+              (Err [s] (= s "key has conflicting slots")) (_ false)))
+    (match (p/observed a "r" "data" [x y (Read :subject "r" :key "x" :site 4)])
+      (Ok [b]
+        (let [(mut loads) (.loads b)]
+          (assert-eq (.index (get loads 0)) 0)
+          (assert-eq (.index (get loads 1)) 1)
+          (assert-eq (.index (get loads 2)) 0)
+          (free! (mut loads)) 0))
+      (Err [_] (assert false)))))
+
+(deftest distinct-lifetimes
+  (assert (p/survives? p/LAYOUT p/WRITE))
+  (assert (not (p/survives? p/VALUE p/WRITE)))
+  (assert (not (p/survives? p/LAYOUT p/GUEST)))
+  (assert (p/survives? p/LAYOUT p/COLLECT))
+  (assert (not (p/survives? p/ADDRESS p/COLLECT))))

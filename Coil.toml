@@ -1,0 +1,3 @@
+[package]
+name = "dynamic"
+source-roots = ["src", "tests"]
