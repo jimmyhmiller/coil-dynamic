@@ -4,6 +4,7 @@
 from bisect import bisect_right
 from collections import Counter
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from select import select
 from struct import unpack_from
 import subprocess as sp
 import tempfile
+import tty
 
 from check import ROOT, APPS, JS, WORKLOADS, audit, js_toolchain, require, run
 from measure import digest, revision
@@ -147,30 +149,48 @@ def summarize(pcs, rows):
                 functions=dict(functions.most_common()), sites=dict(sites.most_common()))
 
 
+def collect(exe, env, report):
+    # A pipe can buffer the entire audit until process exit. A private
+    # terminal makes console output line-buffered without changing JS.
+    reader, writer = os.openpty()
+    output = bytearray()
+    with os.fdopen(reader, 'rb') as stream, os.fdopen(writer, 'wb') as console:
+        tty.setraw(writer)
+        with sp.Popen([exe, '-', str(COUNT)], stdout=console, env=env) as proc:
+            console.close()
+            sampled = False
+            try:
+                while True:
+                    require(select([stream], [], [], 60)[0], 'timed out waiting for guest output')
+                    try:
+                        chunk = os.read(reader, 65536)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:
+                            raise
+                        break  # Slave terminal closed.
+                    if not chunk:
+                        break
+                    output.extend(chunk)
+                    # Only seven short result lines remain after the first
+                    # batch. No startup or full-result audit enters the trace.
+                    if not sampled and b'\nsample ' in output:
+                        run(['/usr/bin/sample', str(proc.pid), str(SECONDS), str(INTERVAL_MS),
+                             '-file', report])
+                        sampled = True
+                require(proc.wait(timeout=30) == 0 and sampled, f'failed to profile {exe.name}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    return output.decode()
+
+
 def profile(name, env, work):
     bundle, exe = APPS / f'{name}-bundle.js', work / name
     run([js_toolchain.driver(env, 'coil-js'), '--specialize', 'on', bundle, '-o', exe], env)
     rows = locations(exe.read_bytes(), bundle)
     expected = audit(run(['node', bundle, str(COUNT)]).stdout)
     report = work / f'{name}.sample'
-    with sp.Popen([exe, '-', str(COUNT)], stdout=sp.PIPE, text=True, env=env) as proc:
-        try:
-            # Wait for audit output. Attaching in dyld can spend most of
-            # the sample window waiting for the Scheme worker to start.
-            require(select([proc.stdout], [], [], 60)[0] and proc.poll() is None,
-                    f'{name} did not reach its audit')
-            cmd = ['/usr/bin/sample', str(proc.pid), str(SECONDS), str(INTERVAL_MS), '-file', report]
-            with sp.Popen(cmd, stdout=sp.DEVNULL) as sampler:
-                try:
-                    output, _ = proc.communicate(timeout=180)
-                    require(sampler.wait(timeout=30) == 0, f'sampling {name} failed')
-                finally:
-                    if sampler.poll() is None:
-                        sampler.kill()
-            require(proc.returncode == 0 and audit(output) == expected, f'bad output for {name}')
-        finally:
-            if proc.poll() is None:
-                proc.kill()
+    require(audit(collect(exe, env, report)) == expected, f'bad output for {name}')
     counts = summarize(leaves(report.read_text()), rows)
     require(counts['worker_samples'] >= 1000, f'too few worker samples for {name}')
     print(name, counts['mapped'], 'of', counts['worker_samples'], list(counts['functions'].items())[:4],
