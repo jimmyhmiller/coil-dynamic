@@ -47,10 +47,11 @@ def verify_pair(assembly, source, receiver, slots):
     first = list(intervals(assembly, line, col))
     second = {(p, off) for p, off, _ in intervals(assembly, line, col + len(lhs) + 5)}
     loads = re.compile(r'ldur x\d+, \[(x\d+), #(\d+)\]')
-    # Relative to the tagged, traced owner. Both vector and object have
-    # a header. The object has eight more tagged header fields.
-    expected = {tuple(3 + 8 * (i + base) for i in slots) for base in (0, 8)}
-    observed, code, listing = set(), {}, []
+    # Both storage representations are addressed from a tagged owner.
+    # The object has eight more tagged header fields than a vector.
+    vector = tuple(3 + 8 * i for i in slots)
+    inline = tuple(67 + 8 * i for i in slots)
+    pairs, code = {}, {}
     for proc, off, length in first:
         if length != 4 or (proc, off + 4) not in second:
             continue
@@ -60,24 +61,68 @@ def verify_pair(assembly, source, receiver, slots):
         at = off // 4
         a, b = (loads.fullmatch(ins[at + i]) for i in range(2))
         if a and b and a[1] == b[1]:
-            observed.add((int(a[2]), int(b[2])))
-            listing.append('\n'.join(ins[at:at+2]))
-    if observed != expected:
-        raise ValueError(f'{receiver} lacks adjacent loads at {line},{col} ({expected}, saw {observed})')
-    # From the token test to the fall-through pair, only shape and
-    # current storage may be read. In particular no property sites.
-    for proc, off, _ in first:
-        if proc not in code:
+            pairs[proc, at] = (a[1], (int(a[2]), int(b[2])))
+
+    # Trace the storage branch to both pairs in the same procedure.
+    # A matching pair at another source site cannot satisfy this check.
+    for (proc, at), (owner, offsets) in pairs.items():
+        if offsets != vector or at < 3:
             continue
         ins = code[proc]
-        at = off // 4
+        storage = re.fullmatch(rf'ldur {owner}, \[(x\d+), #27\]', ins[at - 3])
+        branch = re.fullmatch(r'b\.eq #(-?\d+)', ins[at - 1])
+        if not storage or ins[at - 2] != f'cmp {owner}, #27' or not branch:
+            continue
+        other = at - 1 + int(branch[1]) // 4
+        if pairs.get((proc, other)) != (storage[1], inline):
+            continue
         for i in range(at - 1, max(-1, at - 16), -1):
-            if not re.match(r'cmp x\d+, #3$', ins[i]):
+            if not re.fullmatch(r'cmp x\d+, #3', ins[i]):
                 continue
             path = ins[i:at]
             reads = [x for x in path if x.startswith('ld')]
-            branches = [x for x in path if x.startswith(('b.', 'cb', 'tb'))]
-            if (len(reads) == 2 and reads[0].endswith(', #11]') and reads[1].endswith(', #27]')
-                    and len(branches) == 3 and all(not x.startswith('bl') for x in path)):
-                return '\n'.join(path + listing) + '\n'
-    raise ValueError('expected a shared token and shape guard followed by one storage choice')
+            branches = [(i + n, op) for n, op in enumerate(path) if op.startswith(('b.', 'cb', 'tb'))]
+            if len(reads) != 2 or not reads[0].endswith(f'[{storage[1]}, #11]'):
+                continue
+            if len(branches) != 3 or any(x.startswith('bl') for x in path):
+                continue
+            # Invalid token and stale shape must reach the same miss.
+            targets = [pos + int(op.rsplit('#', 1)[1]) // 4 for pos, op in branches[:2]]
+            if targets[0] == targets[1] and targets[0] not in (at, other):
+                return '\n'.join(path + ins[at:at+2] + ins[other:other+2]) + '\n'
+    raise ValueError(f'{receiver} lacks a shared layout guard and storage branch at {line},{col}')
+
+
+def verify_invoice(assembly, source):
+    """Follow the learned, safe-integer, ordinary-worker edge to its indirect call."""
+    lhs = 'o.debit'
+    pos = source.index(lhs + ' + o.credit')
+    line, col = source.count('\n', 0, pos) + 1, pos - source.rfind('\n', 0, pos)
+    second = {(proc, off) for proc, off, _ in intervals(assembly, line, col + len(lhs) + 3)}
+    paths = []
+    for proc, off, length in intervals(assembly, line, col):
+        if length > 16 or (proc, off + length) not in second:
+            continue
+        ins = disassemble(assembly, proc)
+        path, i = [], off // 4
+        # Conditional branches in this region test the positive tags,
+        # non-zero rejection masks, and the unsigned safe-integer range.
+        while 0 <= i < len(ins) and len(path) < 80:
+            op = ins[i]
+            path.append(op)
+            if op.startswith(('blr ', 'bl ', 'ret')):
+                break
+            branch = re.fullmatch(r'(b(?:\.\w+)?|cbn?z \w+,|tbn?z \w+, #\d+,) #(-?\d+)', op)
+            if branch and branch[1] in ('b', 'b.eq', 'b.ls'):
+                i += int(branch[2]) // 4
+            else:
+                i += 1
+        if (not path[-1].startswith('blr ') or sum(op.endswith(', #9') and op.startswith('cmp ') for op in path) != 1
+                or sum('36028797018963964' in op for op in path) != 1
+                or any(re.fullmatch(r'cmp x\d+, #3', op) for op in path)
+                or sum('lsl #2' in op for op in path) != 2):
+            raise ValueError('unexpected guarded call sequence:\n' + '\n'.join(path))
+        paths.append('\n'.join(path))
+    if len(paths) != 2:
+        raise ValueError('missing inline or backing learned path')
+    return '\n\n'.join(paths) + '\n'

@@ -1,0 +1,7 @@
+[package]
+name = "tier"
+source-roots = ["src"]
+entry = "src/main.coil"
+
+[dependencies]
+dynamic-cir = { path = "../cir" }

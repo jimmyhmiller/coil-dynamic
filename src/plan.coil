@@ -9,7 +9,7 @@
 (defstruct Field [(key String) (index i64)])
 (defstruct Read [(subject String) (key String) (site i64)])
 (defstruct Projection [(read Read) (index i64)])
-(defstruct Batch [(token String) (subject String) (loads (ArrayList Projection))])
+(defstruct Batch [(token String) (subject String) (table bool) (loads (ArrayList Projection))])
 
 ;;; Facts are valid on one successful path. A call into unknown guest
 ;;; code can change both the layout and the contents of reachable values.
@@ -40,6 +40,7 @@
   (block :answer
     (when (or (= subject "") (= token ""))
       (return-from :answer (Err "missing layout evidence")))
+    (when (= subject token) (return-from :answer (Err "receiver aliases its layout evidence")))
     (when (< (len reads) 2) (return-from :answer (Err "fewer than two reads")))
     ;; Validate before allocating the result. Allocator ownership transfers
     ;; to the caller only on success, including outside an arena.
@@ -59,19 +60,21 @@
     (let [(mut loads) (ArrayList::new [Projection] a)]
       (for [read reads]
         (push! (mut loads) (Projection :read read :index (find-field fields (.key read)))))
-      (Ok (Batch :subject subject :token token :loads loads)))))
+      (Ok (Batch :subject subject :token token :table false :loads loads)))))
 
 ;;; A runtime guard checks all the keys together. In this form an index
 ;;; names the offset *in the guarded table* rather than a fixed object
 ;;; offset. The adapter keeps one site per source read, even on repeated
 ;;; keys. A hit on a repeated key may reuse the first certified offset.
-(defn observed [(a (dyn Allocator)) (subject String) (token String) (reads (slice Read))]
+(defn observed [(a (dyn Allocator)) (subject String) (token String) (first i64) (reads (slice Read))]
   (-> (Result Batch String))
   (let [(mut keys) (ArrayList::new [Field] a)]
     (for [i (range 0 (len reads))]
       (let [key (.key (get reads i))]
         (when (< (find-field (slice keys) key) 0)
-          (push! (mut keys) (Field :key key :index i)))))
+          (push! (mut keys) (Field :key key :index (+ first i))))))
     (let [result (batch a subject token (slice keys) reads)]
       (free! (mut keys))
-      result)))
+      (match result
+        (Err [s] (Err s))
+        (Ok [p] (Ok (Batch :subject subject :token token :table true :loads (.loads p))))))))

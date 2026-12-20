@@ -1,0 +1,107 @@
+;;; Descriptions are immutable. Expressions, sites and offsets belong
+;;; to an application of a rule and never to the rule itself.
+(module dynamic.cases)
+(import "dynamic.plan" :as p)
+
+(defstruct Term [(name String) (args String) (effects i64)])
+(defstruct Rule
+  [(name String) (kind String) (resolve Term) (guard Term) (owner Term) (choose Term)
+   (direct Term) (result Term) (pack Term) (miss Term)])
+
+;;; Private cache writes are allowed only on the failure edge of a
+;;; learning guard. All operations between success and load are reads.
+(const LEARN 32)
+(const PACK p/COLLECT)
+(const FALLBACK (| p/GUEST (| p/COLLECT p/THROW)))
+
+(defn has? [(term Term) (arg String)] (-> bool)
+  (block :done
+    (for [word (split (.args term) " ")] (when (= word arg) (return-from :done true)))
+    false))
+
+(defn present? [(t Term)] (-> bool) (!= (.name t) ""))
+
+(defn accepts? [(r Rule) (b p/Batch)] (-> bool)
+  (and (= (.kind r) "project") (= (.table b) (= (.effects (.guard r)) LEARN))))
+
+(defn show-term [(role String) (t Term)] (-> void)
+  (when (present? t)
+    (eprintln "  {} ({} {})" role (.name t) (.args t))) 0)
+
+;;; Show the control flow of a rule before binding it to a source site.
+;;; The target operation extracts a closure. Invoking it is effectful.
+(defn describe [(r Rule)] (-> void)
+  (let [project (= (.kind r) "project") invoke (= (.kind r) "invoke")]
+    (eprintln "case-rule {} {}" (.kind r) (.name r))
+    (show-term "resolve" (.resolve r))
+    (show-term (if (= (.effects (.guard r)) LEARN) "learn on miss" "guard") (.guard r))
+    (show-term "owner" (.owner r))
+    (show-term (if project "choose" "also") (.choose r))
+    (show-term "direct" (.direct r))
+    (show-term (cond project "load" invoke "target" :else "result") (.result r))
+    (when invoke (eprintln "  call target with saved receiver and arguments [guest collect throw]"))
+    (show-term "pack on miss [collect]" (.pack r))
+    (show-term "resume" (.miss r))
+    (eprintln "  live {} [guest collect throw] on throw unwind"
+              (cond project "receiver token earlier-results"
+                    (present? (.resolve r)) "receiver site"
+                    invoke "receiver callee arguments"
+                    :else "left right"))) 0)
+
+(defn validate [(r Rule)] (-> String)
+  (let [guard (.guard r) owner (.owner r) choose (.choose r) direct (.direct r)
+        result (.result r) miss (.miss r)]
+    (cond
+      (= (.name r) "") "unnamed rule"
+      (not (present? guard)) "missing guard"
+      (not (present? miss)) "missing fallback"
+      (!= (.effects miss) FALLBACK) "fallback must permit guest calls, collection and throws"
+      (not (or (= (.effects guard) 0) (and (= (.kind r) "project") (= (.effects guard) LEARN))))
+        "guard could have observable effects"
+      (!= 0 (| (.effects (.resolve r)) (| (| (.effects owner) (.effects choose)) (| (.effects direct) (.effects result)))))
+        "a hit operation has effects"
+      (or (has? guard "owner") (has? miss "owner")) "owner outside successful guard"
+      (and (present? (.pack r)) (or (!= (.kind r) "invoke") (present? (.resolve r))
+                                    (!= (.effects (.pack r)) PACK)))
+        "packing is only valid on an ordinary call miss"
+      (= (.kind r) "project")
+        (cond
+          (not (and (has? guard "receiver") (has? guard "token"))) "guard must bind receiver and evidence"
+          (not (and (has? miss "receiver") (has? miss "site"))) "fallback must use the original receiver and site"
+          (and (present? owner) (not (has? owner "receiver"))) "owner is unrelated to the receiver"
+          (!= (present? choose) (present? direct)) "storage choice needs both paths"
+          (and (present? choose) (not (and (present? owner) (has? choose "owner")
+                                          (has? direct "receiver") (has? direct "index"))))
+            "invalid direct load"
+          (not (and (present? result) (has? result "index")
+                    (has? result (if (present? owner) "owner" "receiver"))))
+            "load needs a proven owner and slot"
+          :else "")
+      (= (.kind r) "invoke")
+        (cond
+          (not (and (has? guard "callee") (has? guard "arity") (has? result "callee")))
+            "call must preserve callee and arity"
+          (present? (.pack r))
+            (if (and (has? (.pack r) "callee") (has? (.pack r) "receiver") (has? (.pack r) "arguments")
+                     (has? miss "packet")
+                     (not (has? miss "site")))
+                "" "packet must preserve the saved callee, receiver and arguments")
+          (has? miss "packet") "missing call packet"
+          (not (has? miss "receiver")) "call must preserve receiver"
+          (present? (.resolve r))
+            (if (and (has? (.resolve r) "receiver") (has? (.resolve r) "site") (has? miss "site")
+                     (not (has? miss "callee")) (not (has? miss "arguments")))
+                "" "resolved lookup must resume from its receiver and site")
+          (has? miss "site") "ordinary call has no lookup site"
+          (not (and (has? miss "callee") (has? miss "arguments"))) "call needs all saved operands"
+          :else "")
+      (= (.kind r) "checked")
+        (cond
+          (not (present? result)) "missing checked result"
+          (and (has? result "left") (not (or (has? guard "left") (has? choose "left"))))
+            "unchecked left operand"
+          (and (has? result "right") (not (or (has? guard "right") (has? choose "right"))))
+            "unchecked right operand"
+          (not (and (has? miss "left") (has? miss "right"))) "fallback must use both saved operands"
+          :else "")
+      :else "unknown rule kind")))

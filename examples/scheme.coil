@@ -1,0 +1,16 @@
+;;; This client emits a standalone Scheme program. Its normal comparison
+;;; is the Scheme numeric tower, including a fixnum/float mixed input.
+(module dynamic.scheme-demo)
+(import "coil.alloc" :use [malloc-allocator])
+(import "dynamic.numbers" :as numbers)
+(import "dynamic.flow" :use [root])
+(import "dynamic.scheme" :as scheme)
+
+(defn main [] (-> i64)
+  (let [code (scheme/checked (malloc-allocator) (numbers/before) 0 "" (root "x") (root "y")
+                            (zeroed scheme/Trace))]
+    (println "(define (before x y) {})" code)
+    (println "(define (show x y) (write (before x y)) (newline))")
+    (println "(show 1 2) (show 3 2) (show 4 4.5) (show 4.5 4)")
+    (println "(show 99999999999999999999999 100000000000000000000000)")
+    0))

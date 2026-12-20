@@ -63,3 +63,35 @@ console.log(reenter({
   get y() { return reenter(first) }
 }))
 console.log(reenter(second), reenter(first))
+
+// Reuse the same layout. A numeric miss must not replay either read.
+const numeric = {x: 0, y: 0}
+for (const [a,b] of [
+  [0, -0], [-0, -0], [NaN, 4], [Infinity, -Infinity],
+  [Number.MAX_SAFE_INTEGER, 0], [Number.MAX_SAFE_INTEGER, 1],
+  [Number.MIN_SAFE_INTEGER, -1], [3.25, 4], [4, "3"]
+]) {
+  numeric.x = a
+  numeric.y = b
+  const v = add(numeric)
+  console.log(typeof v, String(v), Object.is(v, -0))
+}
+const conversion = []
+numeric.x = {valueOf() { conversion.push("left"); numeric.y = 4; return "value" }}
+numeric.y = {valueOf() { conversion.push("right"); return 1 }}
+console.log(add(numeric), conversion.join(","))
+numeric.x = {valueOf() { conversion.push("throw"); throw numeric }}
+numeric.y = {valueOf() { conversion.push("unexpected") }}
+try { add(numeric) } catch (e) { console.log(e === numeric, conversion.join(",")) }
+
+// Keep the shape constant while changing which storage owns the slots.
+function moving(o) { return o.x + o.y }
+const small = {x: 3, y: 5}
+const shrunk = {x: 7, y: 9}
+for (let i = 0; i < 32; ++i) shrunk["p" + i] = i
+for (let i = 31; i >= 0; --i) delete shrunk["p" + i]
+console.log(moving(small), moving(shrunk), moving(small), moving(shrunk))
+function duplicate(o) { return o.z + o.z }
+let reads = 0
+console.log(duplicate({z: 4}), duplicate({z: 5}),
+            duplicate({get z() { return ++reads }}), reads)

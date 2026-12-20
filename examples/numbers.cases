@@ -1,0 +1,6 @@
+;; Ordinary Scheme comparison also accepts floats and exact big integers.
+(checked before
+  (guard fixnum? left)
+  (also fixnum? right)
+  (result %fx-lt/u left right)
+  (miss < left right))

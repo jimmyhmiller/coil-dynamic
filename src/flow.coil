@@ -1,0 +1,71 @@
+;;; Facts are path-local. A shape proof can survive a moving GC even
+;;; though a derived address cannot. A saved value is independent of a
+;;; fact about what a fresh read from memory would produce.
+(module dynamic.flow)
+(import "dynamic.plan" :as p :use [Batch Projection])
+
+;;; The projection list is borrowed for the lifetime of the batch.
+;;; A spelling alone cannot establish which offsets a guard checked.
+(defstruct Facts
+  [(subject String) (token String) (table bool) (loads (slice Projection)) (effects i64)])
+(defn success [(b Batch)] (-> Facts)
+  (Facts :subject (.subject b) :token (.token b) :table (.table b) :loads (slice (.loads b)) :effects 0))
+(defn after [(f Facts) (effects i64)] (-> Facts)
+  (Facts :subject (.subject f) :token (.token f) :table (.table f) :loads (.loads f)
+         :effects (| (.effects f) effects)))
+
+(defn same-load? [(a Projection) (b Projection)] (-> bool)
+  (and (= (.index a) (.index b)) (= (.subject (.read a)) (.subject (.read b)))
+       (= (.key (.read a)) (.key (.read b))) (= (.site (.read a)) (.site (.read b)))))
+
+(defn same-proof? [(x Facts) (y Facts)] (-> bool)
+  (block :done
+    (unless (and (= (.subject x) (.subject y)) (= (.token x) (.token y)) (= (.table x) (.table y))
+                 (= (len (.loads x)) (len (.loads y)))) (return-from :done false))
+    (for [i (range 0 (len (.loads x)))]
+      (unless (same-load? (get (.loads x) i) (get (.loads y) i)) (return-from :done false)))
+    true))
+
+(defn merge [(x Facts) (y Facts)] (-> Facts)
+  (if (same-proof? x y) (after x (.effects y)) (zeroed Facts)))
+
+(defn require-load [(f Facts) (b Batch) (load Projection)] (-> String)
+  (block :done
+    (when (or (= (.token f) "") (not (same-proof? f (success b)))
+              (!= (.subject f) (.subject (.read load))))
+      (return-from :done "unchecked load without matching guard"))
+    (unless (p/survives? p/LAYOUT (.effects f))
+      (return-from :done "stale layout after effect"))
+    (for [known (.loads f)]
+      (when (same-load? known load) (return-from :done "")))
+    "slot not certified by this guard"))
+
+;;; A Scheme let binds a tagged GC root. Non-pointer immediates need no
+;;; relocation. An interior address must be recomputed from its owner.
+(const TAGGED 1)
+(const IMMEDIATE 2)
+(const DERIVED 3)
+(defstruct Value [(id String) (rep i64)])
+(defn root [(id String)] (-> Value) (Value :id id :rep TAGGED))
+
+;;; The ordinary edge resumes with the live inputs at the first
+;;; unperformed operation. The exception edge always unwinds. There is
+;;; no path from a throwing fallback back to the failed guard.
+(const RESUME 1)
+(const UNWIND 2)
+(defstruct Exit [(site i64) (action i64) (live (slice Value))])
+(defn edge [(site i64) (action i64) (live (slice Value))] (-> Exit)
+  (Exit :site site :action action :live live))
+
+(defn check-exit [(e Exit) (effects i64)] (-> String)
+  (block :done
+    (when (< (.site e) 0) (return-from :done "missing continuation site"))
+    (unless (= (.action e) (if (= (& effects p/THROW) 0) RESUME UNWIND))
+      (return-from :done "wrong exception continuation"))
+    (for [v (.live e)]
+      (when (= (.id v) "") (return-from :done "unnamed live value"))
+      (unless (or (= (.rep v) TAGGED) (= (.rep v) IMMEDIATE) (= (.rep v) DERIVED))
+        (return-from :done "unknown representation"))
+      (when (and (= (.rep v) DERIVED) (not (p/survives? p/ADDRESS effects)))
+        (return-from :done "derived address must be recomputed from a root")))
+    ""))

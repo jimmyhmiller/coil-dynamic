@@ -1,0 +1,198 @@
+;;; Lower verified cases to ordinary Scheme control flow. Inputs are
+;;; already evaluated unless a form explicitly binds an expression. The
+;;; Scheme compiler owns root spills, reloads and guest exception edges.
+(module dynamic.scheme)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str :use [StringBuilder])
+(import "dynamic.cases" :as c :use [Rule Term])
+(import "dynamic.flow" :as flow :use [Value root])
+(import "dynamic.plan" :as p :use [Batch])
+
+;;; Each word is a bound Scheme name or literal. Arguments is an ABI
+;;; operand list assembled from saved locals, including any padding.
+(defstruct Inputs
+  [(code String) (observe String) (receiver String) (token String) (site String)
+   (owner String) (empty String) (index String) (left String) (right String)
+   (callee String) (arity String) (arguments String) (packet String)])
+
+(defn lookup [(v Inputs) (key String)] (-> String)
+  (case key
+    "code" (.code v) "observe" (.observe v) "receiver" (.receiver v) "token" (.token v)
+    "site" (.site v) "owner" (.owner v) "index" (.index v) "empty" (.empty v)
+    "left" (.left v) "right" (.right v) "callee" (.callee v) "arity" (.arity v)
+    "arguments" (.arguments v) "packet" (.packet v) "0" "0"
+    (panic "unknown dynamic operand")))
+
+(defn apply [(a (dyn Allocator)) (t Term) (v Inputs)] (-> String)
+  (let [(mut out) (StringBuilder::new a)]
+    (push-str! (mut out) "(")
+    (push-str! (mut out) (.name t))
+    (for [key (split (.args t) " ")]
+      (let [word (lookup v key)]
+        (unless (and (= key "arguments") (= word ""))
+          (when (= word "") (panic "unbound dynamic operand"))
+          (push-str! (mut out) " ")
+          (push-str! (mut out) word))))
+    (push-str! (mut out) ")")
+    (finish! (mut out))))
+
+(defn require [(why String)] (-> void)
+  (unless (= why "") (panic "invalid dynamic case {}" why)) 0)
+
+;;; Check both outgoing edges of each effectful operation. The only
+;;; recovery code is an ordinary call. A throw goes to the enclosing
+;;; handler through the Scheme ABI, without testing a return sentinel.
+(defn check-call [(site i64) (live (slice Value)) (effects i64)] (-> void)
+  (require (flow/check-exit (flow/edge site flow/RESUME live) (& effects (^ -1 p/THROW))))
+  (when (!= 0 (& p/THROW effects))
+    (require (flow/check-exit (flow/edge site flow/UNWIND live) effects))) 0)
+
+(defn fallback [(a (dyn Allocator)) (r Rule) (v Inputs) (site i64) (live (slice Value))] (-> String)
+  (check-call site live (.effects (.miss r)))
+  (apply a (.miss r) v))
+
+(defstruct Trace [(hit String) (miss String)])
+
+(defn instrument [(a (dyn Allocator)) (event String) (body String)] (-> String)
+  (if (= event "") body (str/format a "(begin {} {})" event body)))
+
+(defn checked [(a (dyn Allocator)) (r Rule) (site i64) (code String)
+               (left Value) (right Value) (trace Trace)] (-> String)
+  (require (c/validate r))
+  (let [(mut v) (zeroed Inputs)]
+    (set! (.left v) (.id left))
+    (set! (.right v) (.id right))
+    (set! (.code v) code)
+    (let [guard (apply a (.guard r) v)
+          miss (instrument a (.miss trace) (fallback a r v site [left right]))]
+      (unless (= (.kind r) "checked") (panic "expected a checked operation"))
+      (let [test (if (c/present? (.choose r))
+                     (str/format a "(and {} {})" guard (apply a (.choose r) v)) guard)]
+        (str/format a "(if {} {} {})" test (instrument a (.hit trace) (apply a (.result r) v)) miss)))))
+
+;;; The adapter attaches debug locations without injecting work. Optional
+;;; profiling wraps a whole edge, never individual loads following a guard.
+(deftrait Source [Self]
+  (located [(self Self) (site i64) (code String)] (-> String))
+  (measure [(self Self) (hit bool) (body String)] (-> String)))
+
+(defstruct Slot [(result Value) (site String)])
+
+(defn path [(S Source)] [(a (dyn Allocator)) (r Rule) (b Batch)
+            (inputs Inputs) (slots (slice Slot)) (source S) (operation Term)
+            (hit bool)] (-> String)
+  (let [(mut v) inputs (mut out) (StringBuilder::new a) (mut live) (ArrayList::new [Value] a)
+        (mut facts) (if hit (flow/success b) (zeroed flow/Facts))]
+    (push! (mut live) (root (.subject b)))
+    (push! (mut live) (root (.token b)))
+    (when (and hit (c/present? (.owner r)))
+      (set! facts (flow/after facts (| (.effects (.owner r)) (.effects (.choose r))))))
+    (push-str! (mut out) "(begin")
+    (for [i (range 0 (len slots))]
+      (let [slot (get slots i) load (get (.loads b) i) site (.site (.read load))]
+        (set! (.site v) (.site slot))
+        (set! (.index v) (str/format a "{}" (.index load)))
+        (let [term (if hit
+                      (do (require (flow/require-load facts b load)) (apply a operation v))
+                      (fallback a r v site (slice live)))]
+          (str/format! (mut out) " (set! {} {})" (.id (.result slot)) (located source site term)))
+        (set! facts (flow/after facts (.effects operation)))
+        (push! (mut live) (.result slot))))
+    (free! (mut live))
+    (push-str! (mut out) ")")
+    (finish! (mut out))))
+
+;;; A single decision dominates all unchecked loads. Only evaluated
+;;; results reach the continuation at the join, with no layout fact.
+(defn project [(S Source)] [(a (dyn Allocator)) (r Rule) (b Batch) (inputs Inputs)
+               (slots (slice Slot)) (source S) (body String)] (-> String)
+  (require (c/validate r))
+  (unless (and (c/accepts? r b) (= (len slots) (len (.loads b))) (> (len slots) 0))
+    (panic "projection slots do not match the planned reads"))
+  (let [(mut v) inputs (mut out) (StringBuilder::new a)]
+    (set! (.receiver v) (.subject b))
+    (set! (.token v) (.token b))
+    (push-str! (mut out) "(let (")
+    (for [slot slots]
+      (unless (= (.rep (.result slot)) flow/TAGGED) (panic "projection results must be roots"))
+      (str/format! (mut out) "({} {})" (.id (.result slot)) (.empty v)))
+    (let [test (apply a (.guard r) v)
+          loads (path a r b v slots source (.result r) true)
+          branches (if (c/present? (.choose r))
+                       (str/format a "(if {} {} {})" (apply a (.choose r) v)
+                         (path a r b v slots source (.direct r) true) loads)
+                       loads)
+          hit (if (c/present? (.owner r))
+                  (str/format a "(let (({} {})) {})" (.owner v) (apply a (.owner r) v) branches)
+                  branches)
+          miss (path a r b v slots source (.miss r) false)]
+      (str/format! (mut out) ") (if {} {} {}) {})" test (measure source true hit)
+                   (measure source false miss) body))
+    (finish! (mut out))))
+
+;;; The adapter has already bound the receiver. Capture the callee and
+;;; each argument in order. No lookup or conversion occurs in the guard.
+(defstruct Operand [(value Value) (expr String)])
+
+(defn save! [(out (mut StringBuilder)) (live (mut (ArrayList Value))) (site i64) (item Operand)] (-> void)
+  (check-call site (slice live) c/FALLBACK)
+  (str/format! (mut out) "({} {})" (.id (.value item)) (.expr item))
+  (push! (mut live) (.value item)) 0)
+
+(defn dispatch [(a (dyn Allocator)) (r Rule) (v Inputs) (site i64) (live (slice Value))
+                (args String) (trace Trace)] (-> String)
+  ;; The guarded call itself can collect or unwind. A resolved target
+  ;; replaces the cache in the call's live set, never on the miss edge.
+  (if (c/present? (.resolve r))
+      (check-call site [(get live 0) (root (.callee v))] c/FALLBACK)
+      (check-call site live c/FALLBACK))
+  (let [hit (str/format a "({} {}{})" (apply a (.result r) v) (.receiver v) args)
+        miss (fallback a r v site live)]
+    (str/format a "(if {} {} {})" (apply a (.guard r) v)
+                (instrument a (.hit trace) hit) (instrument a (.miss trace) miss))))
+
+;;; A resolver is a pure lookup of a *possible* zero-argument target.
+;;; Declining to call it resumes the entire read at its original site.
+(defn lookup-call [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
+                   (cache Value) (callee String) (trace Trace)] (-> String)
+  (require (c/validate r))
+  (unless (and (= (.kind r) "invoke") (c/present? (.resolve r))) (panic "missing target lookup"))
+  (let [(mut v) (zeroed Inputs)]
+    (set! (.receiver v) (.id receiver))
+    (set! (.site v) (.id cache))
+    (set! (.callee v) callee)
+    (set! (.arity v) "0")
+    (set! (.code v) code)
+    (str/format a "(let (({} {})) {})" callee (apply a (.resolve r) v)
+                (dispatch a r v site [receiver cache] "" trace))))
+
+(defn invoke [(a (dyn Allocator)) (r Rule) (site i64) (code String) (receiver Value)
+              (target Operand) (args (slice Operand))
+              (padding i64) (pad String) (trace Trace)] (-> String)
+  (require (c/validate r))
+  (unless (and (= (.kind r) "invoke") (not (c/present? (.resolve r)))) (panic "expected an invoke case"))
+  (let [(mut v) (zeroed Inputs) (mut live) (ArrayList::new [Value] a)
+        (mut out) (StringBuilder::new a) (mut names) (StringBuilder::new a)]
+    (push! (mut live) receiver)
+    (push-str! (mut out) "(let* (")
+    (save! (mut out) (mut live) site target)
+    (for [arg args]
+      (save! (mut out) (mut live) site arg)
+      (str/format! (mut names) " {}" (.id (.value arg))))
+    (set! (.callee v) (.id (.value target)))
+    (set! (.receiver v) (.id receiver))
+    (set! (.arity v) (str/format a "{}" (len args)))
+    (set! (.code v) code)
+    (let [actuals (finish! (mut names)) (mut padded) (StringBuilder::new a)]
+      (push-str! (mut padded) actuals)
+      (for [_ (range 0 padding)] (str/format! (mut padded) " {}" pad))
+      (set! (.arguments v) (finish! (mut padded)))
+      ;; Allocate a variable-sized packet only in the miss expression.
+      ;; All its values have been evaluated, including ignored arguments.
+      (when (c/present? (.pack r))
+        (check-call site (slice live) (.effects (.pack r)))
+        (set! (.packet v) (apply a (.pack r) v)))
+      (str/format! (mut out) ") {})" (dispatch a r v site (slice live) actuals trace)))
+    (free! (mut live))
+    (finish! (mut out))))

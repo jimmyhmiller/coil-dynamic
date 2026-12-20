@@ -1,0 +1,60 @@
+;;; A single-threaded guest owns this policy. A worker can compile a copy
+;;; of the snapshot, but only the guest may publish it or enter the code.
+;;; A site owns at most one mapping, including any retiring entry.
+(module tier.site)
+(import "tier.code" :as c :use [Snapshot Image Record])
+
+(const EMPTY 0)
+(const READY 1)
+(const DRAINING 2)
+(const MAX-MISSES 4)
+(defstruct Site
+  [(current Snapshot) (image Image) (state i64) (active i64) (misses i64)])
+
+(defn eligible? [(site (ptr Site))] (-> bool)
+  (and (= (.state site) EMPTY) (< (.misses site) MAX-MISSES) (c/valid? (.current site))))
+
+;;; Consumes the candidate, including on a stale or redundant result.
+(defn publish! [(site (ptr Site)) (candidate Image)] (-> bool)
+  (if (and (eligible? site) (.fixed candidate)
+           (c/same? (.snapshot candidate) (.current site)))
+      (do (set! (.image site) candidate) (set! (.state site) READY) true)
+      (do (c/release! candidate) false)))
+
+(defn retire! [(site (ptr Site))] (-> void)
+  (when (!= (.state site) EMPTY)
+    (set! (.state site) DRAINING)
+    (when (= (.active site) 0)
+      (c/release! (.image site))
+      (set! (.image site) (zeroed Image))
+      (set! (.state site) EMPTY))) 0)
+
+(defn observe! [(site (ptr Site)) (s Snapshot)] (-> void)
+  (unless (c/valid? s) (panic "invalid guest layout"))
+  (unless (c/same? s (.current site))
+    (retire! site)
+    (set! (.current site) s)) 0)
+
+(defn enter! [(site (ptr Site))] (-> bool)
+  (if (= (.state site) READY)
+      (do (set! (.active site) (+ 1 (.active site))) true)
+      false))
+
+(defn leave! [(site (ptr Site)) (result i64)] (-> void)
+  (when (= (.active site) 0) (panic "unbalanced return"))
+  (set! (.active site) (- (.active site) 1))
+  (when (= (.state site) READY)
+    (set! (.misses site) (if (= result c/MISS) (+ 1 (.misses site)) 0)))
+  (when (or (>= (.misses site) MAX-MISSES) (= (.state site) DRAINING))
+    (retire! site)) 0)
+
+;;; A miss transfers to the guest. This probe uses the table entry as
+;;; its independent baseline. Neither entry calls out to other code.
+(defn run [(site (ptr Site)) (baseline Image) (row (ptr Record))] (-> i64)
+  (if (enter! site)
+      (let [result (call-ptr (c/entry (.image site)) row (mut (.current site)))]
+        (leave! site result)
+        result)
+      (do
+        (unless (and (not (.fixed baseline)) (c/valid? (.current site))) (panic "invalid baseline"))
+        (call-ptr (c/entry baseline) row (mut (.current site))))))

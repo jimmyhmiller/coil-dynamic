@@ -1,0 +1,7 @@
+[package]
+name = "dynamic-cir"
+source-roots = ["src"]
+
+[dependencies]
+dynamic = { path = ".." }
+native-backend = { git = "https://github.com/jimmyhmiller/coil-stogir-declarative.git", sha = "ee17aaf7ef0e2568131f17f5e95678a8bd221d95" }

@@ -1,6 +1,20 @@
 (module dynamic.plan-test)
 (import "coil.alloc" :use [malloc-allocator])
 (import "dynamic.plan" :as p :use [Field Read])
+(import "dynamic.numbers" :as numbers)
+(import "dynamic.flow" :as f)
+(import "dynamic.cases" :as c)
+
+(deftest read-checked-operation
+  (let [r (numbers/before)]
+    (assert-eq (.name (.guard r)) "fixnum?")
+    (assert-eq (.name (.result r)) "%fx-lt/u")
+    (assert-eq (.args (.miss r)) "left right")
+    (let [(mut bad) r]
+      (set! (.choose bad) (zeroed c/Term))
+      (assert-eq (c/validate bad) "unchecked right operand")
+      (set! (.guard bad) (.choose r))
+      (assert-eq (c/validate bad) "unchecked left operand"))))
 
 (defn probe [(receiver String) (name String) (site i64)] (-> (Result p/Batch String))
   (p/batch (malloc-allocator) "r" "guard"
@@ -28,16 +42,19 @@
         slot (Field :key "x" :index 0)]
     (assert (match (p/batch a "r" "" [slot] [x y])
               (Err [s] (= s "missing layout evidence")) (_ false)))
+    (assert (match (p/batch a "r" "r" [slot] [x y])
+              (Err [s] (= s "receiver aliases its layout evidence")) (_ false)))
     (assert (match (p/batch a "r" "tag" [slot (Field :key "y" :index 0)] [x y])
               (Err [s] (= s "different keys share a slot")) (_ false)))
     (assert (match (p/batch a "r" "tag" [slot (Field :key "x" :index 1)] [x y])
               (Err [s] (= s "key has conflicting slots")) (_ false)))
-    (match (p/observed a "r" "data" [x y (Read :subject "r" :key "x" :site 4)])
+    (match (p/observed a "r" "data" 3 [x y (Read :subject "r" :key "x" :site 4)])
       (Ok [b]
         (let [(mut loads) (.loads b)]
-          (assert-eq (.index (get loads 0)) 0)
-          (assert-eq (.index (get loads 1)) 1)
-          (assert-eq (.index (get loads 2)) 0)
+          (assert (.table b))
+          (assert-eq (.index (get loads 0)) 3)
+          (assert-eq (.index (get loads 1)) 4)
+          (assert-eq (.index (get loads 2)) 3)
           (free! (mut loads)) 0))
       (Err [_] (assert false)))))
 
@@ -47,3 +64,38 @@
   (assert (not (p/survives? p/LAYOUT p/GUEST)))
   (assert (p/survives? p/LAYOUT p/COLLECT))
   (assert (not (p/survives? p/ADDRESS p/COLLECT))))
+
+(deftest guard-lifetime
+  (match (probe "r" "y" 2)
+    (Ok [b]
+      (let [(mut loads) (.loads b) x (get loads 0) guard (f/success b) empty (zeroed f/Facts)
+            other (p/Projection :read (.read x) :index 99)]
+        (assert-eq (f/require-load guard b x) "")
+        (assert-eq (f/require-load empty b x) "unchecked load without matching guard")
+        (assert-eq (f/require-load guard b other) "slot not certified by this guard")
+        (assert-eq (f/require-load (f/after guard p/RESHAPE) b x) "stale layout after effect")
+        (assert-eq (f/require-load (f/after guard p/GUEST) b x) "stale layout after effect")
+        (assert-eq (f/require-load (f/after guard p/COLLECT) b x) "")
+        (assert-eq (f/require-load (f/merge guard empty) b x) "unchecked load without matching guard")
+        (assert-eq (f/require-load (f/merge guard (f/after guard p/WRITE)) b x) "")
+        (match (probe "r" "x" 3)
+          (Ok [other-batch]
+            (let [(mut other-loads) (.loads other-batch)]
+              (assert-eq (f/require-load guard other-batch (get other-loads 1)) "unchecked load without matching guard")
+              (assert-eq (f/require-load (f/merge guard (f/success other-batch)) b x)
+                         "unchecked load without matching guard")
+              (free! (mut other-loads)) 0))
+          (Err [_] (assert false)))
+        (free! (mut loads)) 0))
+    (Err [_] (assert false))))
+
+(deftest call-continuations
+  (let [root (f/root "receiver") ptr (f/Value :id "address" :rep f/DERIVED)]
+    (assert-eq (f/check-exit (f/edge 1 f/RESUME [root]) p/COLLECT) "")
+    (assert-eq (f/check-exit (f/edge 1 f/RESUME [root ptr]) p/COLLECT)
+               "derived address must be recomputed from a root")
+    (assert-eq (f/check-exit (f/edge 1 f/RESUME [root]) c/FALLBACK) "wrong exception continuation")
+    (assert-eq (f/check-exit (f/edge 1 f/UNWIND [root]) c/FALLBACK) "")
+    (let [(mut bad) (numbers/before)]
+      (set! (.effects (.result bad)) p/WRITE)
+      (assert-eq (c/validate bad) "a hit operation has effects"))))

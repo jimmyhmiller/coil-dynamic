@@ -1,0 +1,63 @@
+;;; Project consecutive reads of 64-bit values in native CIR. A guest
+;;; vouches for a valid record pointer and a private, validated table.
+;;; The table must certify ordinary fields in exactly the order of the
+;;; plan. Its entries are logical indices, never interior pointers.
+(module dynamic-cir.fields)
+(import "coil.alloc" :use [Allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "dynamic.plan" :use [Batch])
+(import "dynamic.flow" :as flow)
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+
+;;; Shape and data are byte offsets from the supplied value, including
+;;; any pointer tag adjustment. Indices in data start at zero.
+(defstruct Layout [(shape i64) (data i64) (count i64)])
+;;; An entry is the slot number shifted left by tag-bits. With a
+;;; one-bit zero tag as in Scheme, byte addressing needs a shift by two.
+(defstruct Table [(layout Layout) (tag-bits i64)])
+
+(defn validate [(b Batch) (record Layout) (table Table)] (-> String)
+  (block :answer
+    (when (or (= (.subject b) "") (= (.token b) "") (= (len (.loads b)) 0))
+      (return-from :answer "missing layout plan"))
+    (when (<= (.count record) 0) (return-from :answer "empty record layout"))
+    (when (and (.table b) (or (< (.tag-bits table) 0) (> (.tag-bits table) 3)))
+      (return-from :answer "indices need zero to three low tag bits"))
+    (let [n (if (.table b) (.count (.layout table)) (.count record))]
+      (for [load (.loads b)]
+        (when (or (< (.index load) 0) (>= (.index load) n))
+          (return-from :answer "slot outside layout"))))
+    ""))
+
+;;; Continue emitting in a new block dominated by this comparison.
+(defn guard! [(f (ptr cir/Func)) (cmp i64) (x u32) (y u32) (miss u32)] (-> void)
+  (let [ok (cir/new-block! f)]
+    (cir/condbr! f (cir/op2! f op/OP-ICMP op/T-I64 x y cmp 0) ok miss)
+    (cir/set-block! f ok)))
+
+;;; For a fixed plan, evidence is the expected shape. For a learned
+;;; plan it is the table pointer. The caller owns the miss block, the
+;;; returned list of SSA values, and any GC roots needed after this run.
+(defn project! [(a (dyn Allocator)) (f (ptr cir/Func)) (b Batch)
+                (record Layout) (table Table) (receiver u32) (evidence u32) (miss u32)]
+  (-> (ArrayList u32))
+  (let [why (validate b record table)]
+    (unless (= why "") (panic "invalid native projection {}" why)))
+  (let [offsets (.layout table)
+        shape (cir/load-mem! f op/T-I64 receiver (.shape record) 8 false)
+        expected (if (.table b) (cir/load-mem! f op/T-I64 evidence (.shape offsets) 8 false) evidence)]
+    (guard! f cir/P-EQ shape expected miss)
+    (let [proof (flow/success b) (mut values) (ArrayList::new [u32] a)]
+      (for [load (.loads b)]
+        (let [why (flow/require-load proof b load) displacement (* (.index load) 8)]
+          (unless (= why "") (panic "invalid native load {}" why))
+          (push! (mut values)
+            (if (.table b)
+                (let [slot (cir/load-mem! f op/T-I64 evidence (+ (.data offsets) displacement) 8 false)
+                      shift (- 3 (.tag-bits table))
+                      off (if (= shift 0) slot (cir/op2! f op/OP-SHL op/T-I64 slot (cir/iconst! f shift) 0 0))
+                      address (cir/op2! f op/OP-ADD op/T-I64 receiver off 0 0)]
+                  (cir/load-mem! f op/T-I64 address (.data record) 8 false))
+                (cir/load-mem! f op/T-I64 receiver (+ (.data record) displacement) 8 false)))))
+      values)))

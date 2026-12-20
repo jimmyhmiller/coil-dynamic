@@ -1,0 +1,147 @@
+;;; Measure the most a leaf version can save. Both entries pay the same
+;;; indirect call, so real tiering has less room to win if it must turn
+;;; inline AOT code into a call. Single-threaded, no guest callbacks.
+(module tier.main)
+(import "coil.args" :as args)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as p)
+(import "native-backend.rt.clock" :as clock)
+(import "tier.code" :as c :use [Image Record Snapshot])
+(import "tier.site" :as site)
+(import "dynamic-cir.fields" :as fields :use [Layout Table])
+
+;;; macOS malloc_statistics_t. The executable code has a separate mapping.
+(defstruct Stats [(blocks u32) (used i64) (high i64) (reserved i64)])
+(extern malloc_zone_statistics :cc (cc/NativeCc::C) [(ptr i8) (ptr Stats)] (-> void))
+(defn heap [] (-> i64)
+  (let [(mut stats) (zeroed Stats)]
+    (malloc_zone_statistics (p/cast (ptr i8) 0) (mut stats))
+    (.used stats)))
+
+(defn record [(shape i64) (x i64) (y i64)] (-> Record)
+  (let [(mut r) (zeroed Record)]
+    (set! (.shape r) shape)
+    (set! (mut (.slots r)) 0 -12)
+    (set! (mut (.slots r)) 1 x)
+    (set! (mut (.slots r)) 2 42)
+    (set! (mut (.slots r)) 3 y)
+    r))
+
+(defn verify [(img Image) (snapshot Snapshot) (row Record) (expected i64)] (-> void)
+  (let [(mut r) row (mut s) snapshot actual (call-ptr (c/entry img) (mut r) (mut s))]
+    (unless (= expected actual) (panic "expected {} got {}" expected actual))) 0)
+
+(defn validate [(img Image) (s Snapshot)] (-> void)
+  (verify img s (record (.shape s) 4 6) 10)
+  (verify img s (record (.shape s) -8 2) -6)
+  (verify img s (record (.shape s) 0 0) 0)
+  (verify img s (record 77 4 6) c/MISS)
+  (verify img s (record (.shape s) 5 2) c/MISS)
+  (verify img s (record (.shape s) 2 5) c/MISS)
+  (verify img s (record (.shape s) 18014398509481982 2) c/MISS)
+  (verify img s (record (.shape s) -18014398509481982 -2) c/MISS))
+
+(const COUNT 2000000)
+(defn sample [(image Image) (s Snapshot) (cell (ptr site/Site)) (routed bool)] (-> i64)
+  (let [(mut rows) (zeroed (array Record 64)) (mut table) s (mut sum) 0 f (c/entry image)]
+    (for [i (range 0 64)] (set! (mut rows) i (record (.shape s) (* i 2) 6)))
+    (let [start (clock/now)]
+      (if routed
+          (for [i (range 0 COUNT)]
+            (set! sum (+ sum (site/run cell image (index (p/cast (ptr Record) (mut rows)) (& i 63))))))
+          (for [i (range 0 COUNT)]
+            (set! sum (+ sum (call-ptr f (index (p/cast (ptr Record) (mut rows)) (& i 63)) (mut table))))))
+      (let [elapsed (- (clock/now) start)]
+        (unless (= sum (* COUNT 69)) (panic "wrong JIT checksum {}" sum))
+        elapsed))))
+
+(defn full-cost [(img Image)] (-> i64)
+  (+ (.translate img) (.compile img) (.map-time img)))
+
+(defn verify-site [(table Image) (s Snapshot) (changed Snapshot)] (-> void)
+  (let [(mut cell) (zeroed site/Site)
+        (mut first) (record (.shape s) 4 6)
+        (mut second) (record (.shape changed) 4 6)]
+    (site/observe! (mut cell) s)
+    (unless (= (site/run (mut cell) table (mut first)) 10) (panic "baseline"))
+    (let [pending (c/compile s true false)]
+      (site/observe! (mut cell) changed)
+      (when (site/publish! (mut cell) pending) (panic "stale publication")))
+    (unless (site/publish! (mut cell) (c/compile changed true false)) (panic "publication"))
+    (unless (= (site/run (mut cell) table (mut second)) 30) (panic "published entry"))
+    ;; Hold an entry through a nested change of plan. New calls use the
+    ;; baseline while the old call retains its executable mapping.
+    (unless (site/enter! (mut cell)) (panic "unavailable entry"))
+    (site/observe! (mut cell) s)
+    (unless (and (= (.state cell) site/DRAINING) (not (site/eligible? (mut cell)))
+                 (= (site/run (mut cell) table (mut first)) 10)) (panic "did not drain"))
+    (verify (.image cell) changed second 30)
+    (site/leave! (mut cell) 30)
+    (unless (site/eligible? (mut cell)) (panic "retained a dead version"))
+    (unless (site/publish! (mut cell) (c/compile s true false)) (panic "republish"))
+    (for [_ (range 0 site/MAX-MISSES)]
+      (unless (= (site/run (mut cell) table (mut second)) c/MISS) (panic "wrong guard")))
+    (unless (and (= (.state cell) site/EMPTY) (not (site/eligible? (mut cell)))
+                 (= (site/run (mut cell) table (mut first)) 10)) (panic "did not back off"))) 0)
+
+;;; Verify each supported table encoding outside the timing loop. Slots
+;;; 0 and 2 make a bad displacement observable even for symmetric sums.
+(defn verify-indices [(s Snapshot)] (-> void)
+  (let [record-layout (Layout :shape 0 :data 8 :count 4)
+        short-layout (Layout :shape 0 :data 8 :count 1)
+        table (c/projections s false) (mut loads) (.loads table)]
+    (when (= (fields/validate table record-layout (Table :layout short-layout :tag-bits 0)) "")
+      (panic "accepted a short table"))
+    (when (= (fields/validate table record-layout (Table :layout record-layout :tag-bits 4)) "")
+      (panic "accepted unrepresentable tag bits"))
+    (free! (mut loads)))
+  (for [bits (range 1 4)]
+    (let [img (c/compile-encoded s false bits false)
+          encoded (Snapshot :shape (.shape s) :left (<< (.left s) bits) :right (<< (.right s) bits))]
+      (verify img encoded (record (.shape s) 12 16) 28)
+      (c/release! img))) 0)
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (args/init! argc argv)
+  (let [show (and (= (args/count) 2) (= (args/nth 1) "--cir"))
+        s (Snapshot :shape 42 :left 1 :right 3)
+        changed (Snapshot :shape 77 :left 0 :right 2)
+        before (heap) fixed (c/compile s true show) retained (- (heap) before)
+        table (c/compile s false show)]
+    (validate fixed s)
+    (validate table s)
+    ;; Even an old entry must decline a row of a different layout.
+    (verify fixed changed (record 77 4 6) c/MISS)
+    (verify table changed (record 77 4 6) 30)
+    (println "cold {} {} {} {} {} {} {}" (.translate fixed) (.compile fixed) (.map-time fixed)
+             (.bytes fixed) (.size (.memory fixed)) (.instructions fixed) retained)
+    (println "table {} {}" (.bytes table) (.instructions table))
+    (unless show
+      (let [base (heap)]
+        (for [i (range 0 31)]
+          (let [img (c/compile s true false)]
+            (validate img s)
+            (println "compile {}" (full-cost img))
+            (c/release! img)))
+        (println "heap_delta {}" (- (heap) base)))
+      (let [(mut cell) (zeroed site/Site)]
+        (site/observe! (mut cell) s)
+        (unless (site/publish! (mut cell) (c/compile s true false)) (panic "benchmark entry"))
+        (sample table s (mut cell) false)
+        (sample fixed s (mut cell) false)
+        (sample table s (mut cell) true)
+        ;; Rotate all three positions. First isolate just constant offsets,
+        ;; then include guest publication checks and active call tracking.
+        (for [i (range 0 21)]
+          (let [(mut times) (zeroed (array i64 3))]
+            (for [j (range 0 3)]
+              (let [k (% (+ i j) 3)]
+                (set! (mut times) k (sample (if (= k 1) fixed table) s (mut cell) (= k 2)))))
+            (println "sample {} {} {} {}" COUNT (get times 0) (get times 1) (get times 2))))
+        (site/retire! (mut cell))))
+    (verify-site table s changed)
+    (verify-indices s)
+    (println "site ok")
+    (c/release! table)
+    (c/release! fixed)
+    0))

@@ -1,0 +1,98 @@
+;;; A guest with fixed-capacity records, each with a shape and four
+;;; tagged values. The VM supplies a valid record pointer and owns the
+;;; shape table. Both entries check the shape and exact integer addition.
+;;; No pointer into the record or VM is embedded in the generated image.
+(module tier.code)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.cc" :as cc)
+(import "dynamic.plan" :as plan :use [Batch Field Read])
+(import "dynamic-cir.fields" :as fields :use [Layout Table guard!])
+(import "native.cir" :as cir)
+(import "native.cir-ops" :as op)
+(import "native.asm" :as asm)
+(import "native-backend.dump" :as dump)
+(import "native-backend.rt.clock" :as clock)
+(import "native-backend.rt.jit" :as jit)
+(import "native-backend.target" :as target)
+(target/machine-pick (import "native-backend.machine-a64" :as machine)
+                     (import "native-backend.machine-x64" :as machine))
+
+(const MISS 3)
+(defstruct Record [(shape i64) (slots (array i64 4))])
+(defstruct Snapshot [(shape i64) (left i64) (right i64)])
+(defstruct Image
+  [(snapshot Snapshot) (fixed bool) (memory jit/Mapped) (bytes i64) (instructions i64)
+   (translate i64) (compile i64) (map-time i64)])
+
+(defn same? [(a Snapshot) (b Snapshot)] (-> bool)
+  (and (= (.shape a) (.shape b)) (= (.left a) (.left b)) (= (.right a) (.right b))))
+
+(defn valid? [(s Snapshot)] (-> bool)
+  (and (> (.shape s) 0) (>= (.left s) 0) (< (.left s) 4)
+       (>= (.right s) 0) (< (.right s) 4) (!= (.left s) (.right s))))
+
+(defn projections [(s Snapshot) (fixed bool)] (-> Batch)
+  (unless (valid? s) (panic "unverified snapshot"))
+  (let [a (malloc-allocator)
+        x (Read :subject "row" :key "x" :site 0) y (Read :subject "row" :key "y" :site 1)]
+    (match (if fixed
+               (plan/batch a "row" "layout"
+                 [(Field :key "x" :index (.left s)) (Field :key "y" :index (.right s))] [x y])
+               (plan/observed a "row" "layout" 0 [x y]))
+      (Ok [batch] batch)
+      (Err [reason] (panic "cannot compile pair {}" reason)))))
+
+(defn bin [(f (ptr cir/Func)) (opcode i64) (x u32) (y u32)] (-> u32)
+  (cir/op2! f opcode op/T-I64 x y 0 0))
+
+(defn translate! [(f (ptr cir/Func)) (s Snapshot) (fixed bool) (tag-bits i64)] (-> void)
+  (cir/reset! f (if fixed "constant-slots" "table-slots"))
+  (let [b (projections s fixed) (mut loads) (.loads b)
+        entry (cir/new-block! f) miss (cir/new-block! f)]
+    (cir/set-block! f entry)
+    (cir/mark-cold! f miss)
+    (let [row (cir/arg! f op/T-I64 false) table (cir/arg! f op/T-I64 false)
+          expected (if fixed (cir/iconst! f (.shape s)) table)
+          layout (Layout :shape 0 :data 8 :count 4)
+          indices (Table :layout (Layout :shape 0 :data 8 :count 2) :tag-bits tag-bits)
+          (mut values) (fields/project! (malloc-allocator) f b layout indices row expected miss)]
+      (let [x (get values 0) y (get values 1)]
+        (guard! f cir/P-EQ (bin f op/OP-AND (bin f op/OP-OR x y) (cir/iconst! f 1))
+                (cir/iconst! f 0) miss)
+        (let [sum (bin f op/OP-ADD x y)]
+          (guard! f cir/P-ULE (bin f op/OP-ADD sum (cir/iconst! f 18014398509481982))
+                  (cir/iconst! f 36028797018963964) miss)
+          (cir/ret1! f sum)))
+      (free! (mut values)))
+    (cir/set-block! f miss)
+    (cir/ret1! f (cir/iconst! f MISS))
+    (cir/finish! f)
+    (free! (mut loads))) 0)
+
+(defn compile-encoded [(s Snapshot) (fixed bool) (tag-bits i64) (show bool)] (-> Image)
+  (let [start (clock/now) (mut func) (cir/Func::new)
+        (mut ta) (asm/Asm::new) (mut out) (machine/compiled-none)]
+    (translate! (mut func) s fixed tag-bits)
+    (when show (dump/cir (mut func)))
+    (let [translated (clock/now)]
+      (machine/compile-to! (p/cast (ptr machine/Module) 0) (machine/settings-read)
+                           (mut func) (mut ta) 0 2 -1 false (mut out))
+      (unless (and (= (len (.reloc-at out)) 0) (> (len (.code out)) 0))
+        (panic "expected a self-contained JIT image"))
+      (let [compiled (clock/now) mem (jit/map-bytes (.code out))
+            bytes (len (.code out)) instructions (len (.insts func))]
+        (machine/compiled-free! (mut out))
+        (asm/asm-free! (mut ta))
+        (cir/func-free! (mut func))
+        (Image :snapshot s :fixed fixed :memory mem :bytes bytes :instructions instructions
+               :translate (- translated start) :compile (- compiled translated)
+               :map-time (- (clock/now) compiled))))))
+
+(defn compile [(s Snapshot) (fixed bool) (show bool)] (-> Image)
+  (compile-encoded s fixed 0 show))
+
+(defn entry [(image Image)] (-> (fnptr (cc/NativeCc::C) [(ptr Record) (ptr Snapshot)] i64))
+  (p/cast (fnptr (cc/NativeCc::C) [(ptr Record) (ptr Snapshot)] i64) (.base (.memory image))))
+
+(defn release! [(image Image)] (-> void) (jit/release! (.memory image)))

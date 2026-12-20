@@ -1,3 +1,9 @@
 [package]
 name = "dynamic"
-source-roots = ["src", "tests"]
+source-roots = ["src", "tests", "examples"]
+
+[readers]
+".cases" = "dynamic.reader/reader"
+
+[modules]
+"dynamic.numbers" = "examples/numbers.cases"

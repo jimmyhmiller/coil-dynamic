@@ -1,0 +1,103 @@
+;;; A .cases file describes existing language primitives. Reading it
+;;; emits typed Coil values. The engine can read the very same terms to
+;;; check that the primitives behind them meet the effect contract.
+(module dynamic.reader)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as p)
+(import "coil.readers" :as readers)
+(import "coil.string" :as str :use [StringBuilder])
+(import "dynamic.cases" :as c :use [Rule Term])
+
+(defn word [(form Code)] (-> String)
+  (unless (p/code-sym? form) (p/error "expected a symbol in a dynamic case"))
+  (p/code-sym form))
+
+(defn allowed? [(kind String) (role String) (arg String)] (-> bool)
+  (or (= arg "0") (and (= arg "code") (= role "miss"))
+    (case kind
+      "project"
+        (or (= arg "receiver") (= arg "token")
+          (and (= arg "observe") (= role "learn"))
+          (and (= arg "site") (= role "miss"))
+          (and (= arg "index") (or (= role "load") (= role "direct") (= role "miss")))
+          (and (= arg "empty") (= role "choose"))
+          (and (= arg "owner") (or (= role "load") (= role "choose"))))
+      "checked" (or (= arg "left") (= arg "right"))
+      "invoke" (or (and (!= role "resolve") (or (= arg "callee") (= arg "arity")))
+                   (and (or (= role "resolve") (= role "miss")) (or (= arg "receiver") (= arg "site")))
+                   (and (= role "pack") (= arg "receiver"))
+                   (and (= role "miss") (= arg "packet"))
+                   (and (or (= role "miss") (= role "pack")) (= arg "arguments")))
+      false)))
+
+(defn term [(kind String) (role String) (clause Code)] (-> Term)
+  (let [(mut args) (StringBuilder::new (malloc-allocator))]
+    (for [i (range 2 (len clause))]
+      (let [arg (get clause i)
+            key (if (and (p/code-int? arg) (= (p/code-int arg) 0)) "0" (word arg))]
+        (unless (allowed? kind role key)
+          (p/error (str/format (malloc-allocator) "{} is unavailable in {} {}" key kind role)))
+        (when (> i 2) (push-str! (mut args) " "))
+        (push-str! (mut args) key)))
+    (Term :name (word (get clause 1)) :args (finish! (mut args))
+          :effects (case role "miss" c/FALLBACK "learn" c/LEARN "pack" c/PACK 0))))
+
+(defn unique [(old Term) (new Term)] (-> Term)
+  (when (c/present? old) (p/error "duplicate clause in dynamic case"))
+  new)
+
+(defn parse [(form Code)] (-> Rule)
+  (unless (and (p/code-list? form) (>= (len form) 3)) (p/error "expected (project|checked|invoke NAME clauses...)"))
+  (let [kind (word (get form 0)) (mut r) (zeroed Rule)]
+    (set! (.kind r) kind)
+    (set! (.name r) (word (get form 1)))
+    (for [i (range 2 (len form))]
+      (let [clause (get form i)]
+        (unless (and (p/code-list? clause) (>= (len clause) 3)) (p/error "expected (role primitive operands...)"))
+        (let [role (word (get clause 0)) t (term kind role clause)]
+          (cond
+            (= role "miss") (set! (.miss r) (unique (.miss r) t))
+            (and (= kind "invoke") (= role "pack")) (set! (.pack r) (unique (.pack r) t))
+            (and (= kind "invoke") (= role "resolve")) (set! (.resolve r) (unique (.resolve r) t))
+            (or (= role "guard") (and (= role "learn") (= kind "project")))
+              (set! (.guard r) (unique (.guard r) t))
+            (and (= kind "project") (= role "owner")) (set! (.owner r) (unique (.owner r) t))
+            (or (and (= kind "project") (= role "choose")) (and (= kind "checked") (= role "also")))
+              (set! (.choose r) (unique (.choose r) t))
+            (and (= kind "project") (= role "direct")) (set! (.direct r) (unique (.direct r) t))
+            (or (and (= kind "project") (= role "load")) (and (= kind "checked") (= role "result"))
+                (and (= kind "invoke") (= role "target")))
+              (set! (.result r) (unique (.result r) t))
+            :else (p/error (str/format (malloc-allocator) "unexpected {} in {}" role kind))))))
+    (let [why (c/validate r)]
+      (unless (= why "") (p/error (str/format (malloc-allocator) "{}: {}" (.name r) why))))
+    r))
+
+(defn emit [(t Term)] (-> Code)
+  `(c/Term :name ~(.name t) :args ~(.args t) :effects ~(.effects t)))
+
+(defn definition [(name Code) (r Rule)] (-> Code)
+  `(defn ~name [] (-> c/Rule)
+     (c/Rule :name ~(.name r) :kind ~(.kind r)
+             :resolve ~(emit (.resolve r)) :guard ~(emit (.guard r))
+             :owner ~(emit (.owner r)) :choose ~(emit (.choose r))
+             :direct ~(emit (.direct r)) :result ~(emit (.result r))
+             :pack ~(emit (.pack r)) :miss ~(emit (.miss r)))))
+
+(defstruct Cases [])
+(impl readers/Reader Cases
+  (read [(self Cases) (input readers/Input)] (-> readers/Read)
+    (let [(mut forms) (p/code-list-new) (mut dump) (p/code-list-new)
+          decls (p/code-read (.text input) `(reader-config))]
+      (for [i (range 1 (len decls))]
+        (let [decl (get decls i) rule (parse decl)
+              name (p/datum->syntax (.context input) (get decl 1))]
+          (p/code-list-push! (mut forms) (definition name rule))
+          (p/code-list-push! (mut dump) `(c/describe (~name)))))
+      (readers/read-all input
+        `(do (import "dynamic.cases" :as c)
+             ~@(p/code-list-done forms)
+             (defn ~(p/datum->syntax (.context input) "describe") [] (-> void)
+               ~@(p/code-list-done dump) 0))))))
+
+(const reader (Cases))
